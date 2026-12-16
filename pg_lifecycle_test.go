@@ -260,9 +260,13 @@ func TestCapabilityPGFailClosed(t *testing.T) {
 	}
 	for _, tc := range invalidCases {
 		dec, err := env.authorize(tc.caller, tc.ref, tc.subKey)
-		requireErrorIs(t, err, capability.ErrInvalidInput, tc.name)
-		if dec != zero {
-			t.Fatalf("%s: invalid input must return the zero decision, got %+v", tc.name, dec)
+		requireNoError(t, err, tc.name+" (input_invalid is a deterministic refusal, not an unavailable error)")
+		checkDecision(t, dec, false, contracts.AuthorizationReasonInputInvalid, "", "", "")
+		if dec.Ref != tc.ref || dec.SubKey != tc.subKey {
+			t.Fatalf("%s: input_invalid must bind the requested ref/sub_key, got ref=%+v sub_key=%q", tc.name, dec.Ref, dec.SubKey)
+		}
+		if !dec.ObservedAt.Equal(env.clock.Now()) {
+			t.Fatalf("%s: ObservedAt = %v, want %v", tc.name, dec.ObservedAt, env.clock.Now())
 		}
 	}
 
@@ -407,11 +411,12 @@ func TestCapabilityPGMigrationAndSchemaCheck(t *testing.T) {
 
 	first, err := capability.Migrate(ctx, db.dsn)
 	requireNoError(t, err, "first Migrate")
-	if first.PreviousVersion != 0 || first.Version != capability.SchemaVersion || len(first.Applied) != 1 {
+	if first.PreviousVersion != 0 || first.Version != capability.SchemaVersion || len(first.Applied) != 2 {
 		t.Fatalf("first MigrationResult = %+v", first)
 	}
-	if first.Applied[0].Version != 1 || first.Applied[0].Name != "capability_schema" {
-		t.Fatalf("first applied migration = %+v", first.Applied[0])
+	if first.Applied[0].Version != 1 || first.Applied[0].Name != "capability_schema" ||
+		first.Applied[1].Version != 2 || first.Applied[1].Name != "builtin_review_f4_null" {
+		t.Fatalf("first applied migrations = %+v", first.Applied)
 	}
 	second, err := capability.Migrate(ctx, db.dsn)
 	requireNoError(t, err, "second Migrate")
@@ -455,6 +460,22 @@ func TestCapabilityPGMigrationAndSchemaCheck(t *testing.T) {
 	_, err = db.ownerPool.Exec(ctx, `DELETE FROM capability.schema_migrations WHERE version = 999`)
 	requireNoError(t, err, "remove future ledger row")
 
+	// A ledger row with the right max version but a wrong name is a mismatch.
+	_, err = db.ownerPool.Exec(ctx, `UPDATE capability.schema_migrations SET name = 'renamed' WHERE version = 1`)
+	requireNoError(t, err, "rename ledger row")
+	_, err = capability.Open(ctx, db.dsn)
+	requireErrorIs(t, err, capability.ErrSchemaVersionMismatch, "Open with renamed ledger row")
+	_, err = db.ownerPool.Exec(ctx, `UPDATE capability.schema_migrations SET name = 'capability_schema' WHERE version = 1`)
+	requireNoError(t, err, "restore ledger row name")
+
+	// A missing fact table is ErrSchemaMissing even when the ledger is current.
+	_, err = db.ownerPool.Exec(ctx, `ALTER TABLE capability.grants RENAME TO grants_missing_probe`)
+	requireNoError(t, err, "hide grants table")
+	_, err = capability.Open(ctx, db.dsn)
+	requireErrorIs(t, err, capability.ErrSchemaMissing, "Open with missing grants table")
+	_, err = db.ownerPool.Exec(ctx, `ALTER TABLE capability.grants_missing_probe RENAME TO grants`)
+	requireNoError(t, err, "restore grants table")
+
 	// A ledger that lost the applied migration is also a mismatch.
 	_, err = db.ownerPool.Exec(ctx, `DELETE FROM capability.schema_migrations WHERE version = 1`)
 	requireNoError(t, err, "delete applied ledger row")
@@ -480,6 +501,8 @@ func TestCapabilityPGMigrationSerializes(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	migrations, err := capability.Migrations()
+	requireNoError(t, err, "Migrations")
 	appliedTotal := 0
 	for i := 0; i < workers; i++ {
 		requireNoError(t, errs[i], "concurrent Migrate")
@@ -488,18 +511,16 @@ func TestCapabilityPGMigrationSerializes(t *testing.T) {
 		}
 		appliedTotal += len(results[i].Applied)
 	}
-	if appliedTotal != 1 {
-		t.Fatalf("total applied migrations across concurrent migrators = %d, want 1", appliedTotal)
+	if appliedTotal != len(migrations) {
+		t.Fatalf("total applied migrations across concurrent migrators = %d, want %d", appliedTotal, len(migrations))
 	}
 	var ledgerRows int
 	requireNoError(t, db.ownerPool.QueryRow(ctx, `SELECT count(*) FROM capability.schema_migrations`).Scan(&ledgerRows), "count ledger rows")
-	if ledgerRows != 1 {
-		t.Fatalf("ledger rows = %d, want 1", ledgerRows)
+	if ledgerRows != len(migrations) {
+		t.Fatalf("ledger rows = %d, want %d", ledgerRows, len(migrations))
 	}
 
 	// Migration files are ordered and end at SchemaVersion.
-	migrations, err := capability.Migrations()
-	requireNoError(t, err, "Migrations")
 	if len(migrations) == 0 || migrations[len(migrations)-1].Version != capability.SchemaVersion {
 		t.Fatalf("embedded migrations = %d entries, last version unexpected", len(migrations))
 	}

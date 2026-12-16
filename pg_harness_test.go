@@ -182,8 +182,12 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("migrate temporary database: %v", err)
 	}
-	if res.Version != capability.SchemaVersion || res.PreviousVersion != 0 || len(res.Applied) != 1 {
-		t.Fatalf("first migration result = %+v, want version %d from 0 with one applied", res, capability.SchemaVersion)
+	migs, err := capability.Migrations()
+	if err != nil {
+		t.Fatalf("list embedded migrations: %v", err)
+	}
+	if res.Version != capability.SchemaVersion || res.PreviousVersion != 0 || len(res.Applied) != len(migs) {
+		t.Fatalf("first migration result = %+v, want version %d from 0 with %d applied", res, capability.SchemaVersion, len(migs))
 	}
 	clock := newTestClock(testBaseTime)
 	store, err := capability.Open(ctx, db.dsn, capability.WithClock(clock.Now))

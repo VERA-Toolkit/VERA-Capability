@@ -152,7 +152,7 @@ func TestCapabilityPGReviewSeqOrder(t *testing.T) {
 func TestCapabilityPGReviewBindingAndExpiry(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := env.ctx()
-	rel, _, gr := env.seedAllowed()
+	rel, rev1, gr := env.seedAllowed()
 	_ = gr
 	t0 := testBaseTime
 
@@ -207,6 +207,16 @@ func TestCapabilityPGReviewBindingAndExpiry(t *testing.T) {
 	if asset.Valid || snapshotRef.Valid || supplier.Valid || transport.Valid || credential.Valid || conditions.Valid {
 		t.Fatalf("builtin F4 columns must be SQL NULL: %+v %+v %+v %+v %+v %+v", asset, snapshotRef, supplier, transport, credential, conditions)
 	}
+	// The database CHECK (migration 0002) rejects a direct INSERT that tries
+	// to populate an F4 column on a builtin review.
+	rawF4 := `INSERT INTO capability.reviews
+		(review_id, release_id, release_digest, tool_digest, source_kind, owner, supplier_ref,
+		 reviewer_actor, reviewer_roles, verdict, rule_version, evidence_digest, reviewed_at)
+		VALUES ('raw-f4-builtin', 'rel-read-v1', 'sha256:release-read-v1', 'sha256:tool-read-v1',
+		 'builtin', 'vera-agent', 'supplier:raw', 'service:someone-else',
+		 ARRAY['capability-reviewer'], 'approved', 'rule-1', 'sha256:evidence-raw', now())`
+	_, err = env.ownerPool.Exec(ctx, rawF4)
+	requireSQLState(t, err, "23514")
 	assertFactCounts(t, env, 1, 1, 1, 0)
 
 	// Supersedes must name an earlier review of the same release.
@@ -225,8 +235,8 @@ func TestCapabilityPGReviewBindingAndExpiry(t *testing.T) {
 	})
 	requireNoError(t, err, "register other release")
 	otherReview := env.recordReview(defaultReviewCmd("rev-other-1", otherRel))
-	if otherReview.ReviewSeq != 2 {
-		t.Fatalf("other review seq = %d, want 2", otherReview.ReviewSeq)
+	if otherReview.ReviewSeq <= rev1.ReviewSeq {
+		t.Fatalf("other review seq = %d, want greater than %d", otherReview.ReviewSeq, rev1.ReviewSeq)
 	}
 	cross := contracts.ReviewID("rev-other-1")
 	cmdCross := defaultReviewCmd("rev-bad-super-2", rel)

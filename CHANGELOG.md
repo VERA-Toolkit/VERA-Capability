@@ -2,12 +2,78 @@
 
 All notable changes to `VERA-Capability` are recorded here.
 
+## [Unreleased] — 2026-12-16 — CA-2 review fixes (spec + std NO-GO items)
+
+- **M1 concurrency idempotency fix (RegisterRelease).** Natural-key and
+  capability-version prechecks that observe a row carrying the same
+  `ReleaseID` now settle it through the same-request comparison
+  (`releaseMatches`: matching replay returns the original receipt, differing
+  fields return `ErrConflict`); a hit with a different `ReleaseID` remains
+  `ErrConflict`. A race that reaches INSERT is still settled by the
+  unique-violation retry. Added real-PG regressions: 24 rounds × 8 concurrent
+  identical RegisterRelease requests all succeed with one row/identical
+  receipts; 4 rounds × 8 different-ID same-natural-key requests produce
+  exactly one winner and `ErrConflict` losers; concurrent identical
+  RecordReview/Grant/Revoke calls all return the original receipt with one
+  row; distinct revocation IDs racing for one Grant yield one winner and
+  `ErrAlreadyRevoked` losers carrying the winner's ID.
+- **GrantAppRole security hardening.** Provisioning now runs in one
+  transaction: precheck rejects superuser / BYPASSRLS / CREATEDB / CREATEROLE
+  / REPLICATION roles, owners of the capability schema, any relation or any
+  routine in it, and any target/membership-closure role holding wider
+  privileges (schema CREATE; UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER on the
+  four fact tables; anything beyond SELECT on the ledger; includes inherited,
+  column-level and PUBLIC grants). After REVOKE/GRANT it re-checks the exact
+  effective privilege set and the closure, rolling the whole transaction back
+  and returning an `ErrInvalidInput`-wrapped error on any wider/missing
+  privilege. Real-PG regressions cover a non-superuser schema owner, a
+  non-superuser table owner, a member inheriting a column-level UPDATE,
+  a direct DELETE grant and a BYPASSRLS role.
+- **Contracts errata for invalid Authorize input.** Dependency updated to
+  `VERA-Core v0.0.0-20261216071849-6a0e52c57f11` (commit `6a0e52c57f116…`,
+  PR #5), which adds `AuthorizationReasonInputInvalid = capability_input_invalid`
+  (closed vocabulary of nine values). `Authorize` now returns
+  `Allowed=false`, `Reason=capability_input_invalid`, `nil` error with the
+  canonical `ObservedAt`, the requested `Ref`/`SubKey` echoed and all matched
+  IDs empty for invalid caller/ref/sub_key inputs. Storage failures still
+  return the zero decision plus an error. README/tests updated.
+- **Schema migration 0002 + startup validation.** Migration
+  `0002_builtin_review_f4_null` adds the DB CHECK that builtin reviews keep
+  all F4-only metadata columns NULL (direct SQL cannot populate them);
+  `SchemaVersion = 2`. `CheckSchema` now verifies the ledger and all four fact
+  tables exist and that the ledger rows exactly match the embedded migration
+  versions and names (not just max(version)); tests cover renamed ledger
+  rows and a missing fact table.
+- **Deterministic concurrency evidence for review sequencing.** Added
+  `TestCapabilityPGReviewAppendSerialization` (another connection holds the
+  same Release advisory xact lock; RecordReview is observed blocked on the
+  advisory lock with zero inserted rows until the holder commits, then gets
+  the next sequence value and the following append gets a higher one) and
+  `TestCapabilityPGReviewEffectiveSeqNotCommitOrder` (low-seq transaction
+  commits after the high-seq transaction in both verdict orientations; the
+  effective review/Authorship decision follows max `review_seq` and never
+  regresses to the late-committed lower seq). The append-serialization test
+  fails if the advisory lock is removed (mutation-checked).
+- **Acceptance gate.** `scripts/check.sh` now defaults to strict acceptance:
+  missing `VERA_TEST_PG_DSN` exits 2, and the run must finish exit 0 with
+  FAIL=0, SKIP=0 and exactly `VERA_CAPABILITY_EXPECTED_PASS` (19) `--- PASS:`
+  lines. Database-free checks require explicit `--unit` and are labelled
+  "UNIT MODE (not acceptance evidence)". Added `.github/workflows/ci.yml`
+  with a real `postgres:16-alpine` service that runs the same gate and
+  asserts the no-DSN invocation fails closed.
+- README records the idempotency check order (role gate + input validation
+  before replay/conflict decisions), the updated dependency pin, the C2
+  `sub_key` errata still pending the main repository, and the resolved
+  invalid-input reason.
+
 ## [Unreleased] — 2026-12-16 — CA-2 first slice
 
 - Added the independent Go module `github.com/VERA-Toolkit/VERA-Capability`
-  (Go 1.27.4), depending on the CA-1 `VERA-Core` contracts pseudo-version
-  `v0.0.0-20261216054047-283567fa3ac2` and `pgx/v5`. It imports no
-  agent/router/internal code and does not duplicate the CA-1 value types.
+  (Go 1.27.4), initially depending on the CA-1 `VERA-Core` contracts
+  pseudo-version `v0.0.0-20261216054047-283567fa3ac2` (later advanced to the
+  input-invalid errata commit; see the review-fix section above) and `pgx/v5`.
+  It imports no agent/router/internal code and does not duplicate the CA-1
+  value types.
 - Added the PostgreSQL `capability` schema (migration `0001_capability_schema`)
   with append-only `releases`, `reviews`, `grants`, `revocations`, an
   independent `capability.schema_migrations` ledger, an embedded `Migrator`,
@@ -27,10 +93,11 @@ All notable changes to `VERA-Capability` are recorded here.
   review ordering and expiry, role separation/self-grant, idempotency, new
   versions with no inheritance, revocation arms, fail-closed inputs/errors,
   concurrent visibility, migrations and the SELECT/INSERT-only app role.
-- Recorded open items and deviations in `README.md`: invalid `Authorize` input
-  reason code is not frozen (typed error + zero decision used, fail-closed);
-  row-locking replaced by transaction advisory locks so the app role needs no
-  UPDATE privilege; dependency pin uses the CA-1 commit `283567fa3ac2`;
+- Recorded deviations in `README.md` at the time: the invalid `Authorize` input
+  reason code was initially left open (typed error + zero decision,
+  fail-closed) and is superseded by the review-fix section above which
+  implements the frozen `capability_input_invalid` reason; row-locking replaced
+  by transaction advisory locks so the app role needs no UPDATE privilege;
   `sub_key = tool:<tool_name>` implemented but not claimed owner-frozen.
 
 Not included in this slice: agent-side builtin adapter, runtime wiring

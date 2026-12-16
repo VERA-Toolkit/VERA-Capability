@@ -15,7 +15,9 @@ import (
 // errors that match none of these sentinels and must be treated as
 // authority-unavailable.
 var (
-	// ErrInvalidInput marks a malformed command or Authorize input.
+	// ErrInvalidInput marks malformed governance command input, or a target
+	// role rejected by GrantAppRole provisioning. Invalid Authorize input is a
+	// deterministic decision reason (capability_input_invalid), not this error.
 	ErrInvalidInput = errors.New("capability: invalid input")
 	// ErrConflict marks a reused stable ID with different request fields, or a
 	// different ReleaseID colliding with a registered natural key.

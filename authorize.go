@@ -78,20 +78,22 @@ LEFT JOIN latest_review lr ON true`
 // Authorize returns the authority's current decision for one exact
 // (caller, ref, subKey) request. It is read-only and side-effect free.
 //
-// Input validation failures have no frozen closed-set reason code (see
-// README "Open blockers"): they return the zero decision plus a non-nil error
-// wrapping ErrInvalidInput. Callers must check error first and treat any
-// non-nil error as authority-unavailable (fail closed). Storage errors also
-// return the zero decision plus a wrapped error.
+// Input validation failures are a deterministic refusal: Allowed=false,
+// Reason=capability_input_invalid (contracts.AuthorizationReasonInputInvalid,
+// the lead-frozen contracts errata), a nil error, the canonical ObservedAt
+// and the requested Ref/SubKey echoed back, with all matched IDs empty. They
+// are never an authority-unavailable error. Storage errors still return the
+// zero decision plus a wrapped error; callers must check error first and treat
+// any non-nil error as authority-unavailable (fail closed).
 //
 // With a nil error, the decision always binds the exact ref and subKey and
 // ObservedAt. Allow binds the matched GrantID, ReleaseID and ReviewID. A deny
 // binds only objects determined up to its failing step (see README table).
 func (s *Store) Authorize(ctx context.Context, caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (contracts.AuthorizationDecision, error) {
-	if err := validateAuthorizeInput(caller, ref, subKey); err != nil {
-		return contracts.AuthorizationDecision{}, err
-	}
 	now := s.now()
+	if err := validateAuthorizeInput(caller, ref, subKey); err != nil {
+		return denyDecision(now, ref, subKey, contracts.AuthorizationReasonInputInvalid), nil
+	}
 	facts, err := s.readAuthorizationFacts(ctx, caller, ref, subKey)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -92,20 +93,104 @@ func (s *Store) Close() {
 	}
 }
 
-// CheckSchema verifies that capability.schema_migrations exists and that its
-// highest version equals SchemaVersion. The app role only needs SELECT on the
-// migration ledger for this check.
+// CheckSchema verifies that the ledger and all four fact tables exist and that
+// capability.schema_migrations contains exactly the embedded migrations
+// (versions and names) up to SchemaVersion. The app role only needs SELECT on
+// the migration ledger and the tables for this check. Missing objects return
+// ErrSchemaMissing; a missing, extra, renamed or future ledger row returns
+// ErrSchemaVersionMismatch.
 func (s *Store) CheckSchema(ctx context.Context) error {
-	var current int64
-	const q = `SELECT COALESCE((SELECT max(version) FROM capability.schema_migrations), 0)::bigint`
-	if err := s.pool.QueryRow(ctx, q).Scan(&current); err != nil {
+	const objectsSQL = `SELECT
+		to_regclass('capability.schema_migrations') IS NOT NULL,
+		to_regclass('capability.releases') IS NOT NULL,
+		to_regclass('capability.reviews') IS NOT NULL,
+		to_regclass('capability.grants') IS NOT NULL,
+		to_regclass('capability.revocations') IS NOT NULL`
+	var haveLedger, haveReleases, haveReviews, haveGrants, haveRevocations bool
+	if err := s.pool.QueryRow(ctx, objectsSQL).Scan(
+		&haveLedger, &haveReleases, &haveReviews, &haveGrants, &haveRevocations); err != nil {
+		return fmt.Errorf("capability: check schema objects: %w", err)
+	}
+	var missing []string
+	if !haveLedger {
+		missing = append(missing, "capability.schema_migrations")
+	}
+	if !haveReleases {
+		missing = append(missing, "capability.releases")
+	}
+	if !haveReviews {
+		missing = append(missing, "capability.reviews")
+	}
+	if !haveGrants {
+		missing = append(missing, "capability.grants")
+	}
+	if !haveRevocations {
+		missing = append(missing, "capability.revocations")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: missing %s", ErrSchemaMissing, strings.Join(missing, ", "))
+	}
+	known, err := allMigrations()
+	if err != nil {
+		return err
+	}
+	if known[len(known)-1].Version != SchemaVersion {
+		return schemaMismatch("binary migration set ends at version %d but SchemaVersion is %d",
+			known[len(known)-1].Version, SchemaVersion)
+	}
+	applied, err := s.loadLedger(ctx)
+	if err != nil {
 		if isUndefinedTable(err) {
 			return fmt.Errorf("%w: %v", ErrSchemaMissing, err)
 		}
-		return fmt.Errorf("capability: check schema: %w", err)
+		return fmt.Errorf("capability: check schema ledger: %w", err)
 	}
-	if current != SchemaVersion {
-		return schemaMismatch("database has migration version %d, binary expects %d", current, SchemaVersion)
+	return verifyCurrentLedger(known, applied)
+}
+
+func (s *Store) loadLedger(ctx context.Context) (map[int64]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT version, name FROM capability.schema_migrations ORDER BY version`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	applied := make(map[int64]string)
+	for rows.Next() {
+		var version int64
+		var name string
+		if err := rows.Scan(&version, &name); err != nil {
+			return nil, err
+		}
+		applied[version] = name
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return applied, nil
+}
+
+func verifyCurrentLedger(known []Migration, applied map[int64]string) error {
+	want := make(map[int64]string, len(known))
+	for _, mig := range known {
+		want[mig.Version] = mig.Name
+	}
+	for _, version := range sortedVersions(applied) {
+		name, ok := want[version]
+		if !ok {
+			return schemaMismatch("database contains unknown migration version %d", version)
+		}
+		if name != applied[version] {
+			return schemaMismatch("migration version %d is named %q in the database but %q in this binary",
+				version, applied[version], name)
+		}
+	}
+	for _, mig := range known {
+		if _, ok := applied[mig.Version]; !ok {
+			return schemaMismatch("database is missing migration version %d (%s)", mig.Version, mig.Name)
+		}
+	}
+	if len(applied) != len(known) {
+		return schemaMismatch("database ledger has %d migrations, binary expects %d", len(applied), len(known))
 	}
 	return nil
 }

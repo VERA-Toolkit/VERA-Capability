@@ -36,31 +36,20 @@ func (s *Store) RegisterRelease(ctx context.Context, actor TrustedActor, cmd Reg
 			return err
 		}
 		if found {
-			if releaseMatches(existing, actor, roles, cmd) {
-				out = existing
-				return nil
+			settled, err := settleReleaseReplay(existing, actor, roles, cmd)
+			if err != nil {
+				return err
 			}
-			return conflict("release %q already exists with different request fields", cmd.ReleaseID)
+			out = settled
+			return nil
 		}
-		other, found, err := queryRelease(ctx, tx, selectReleaseByNaturalKeySQL,
-			cmd.Manifest.Ref.ServerID, cmd.Manifest.Ref.Version, cmd.Manifest.Ref.ToolName)
+		other, replay, err := checkReleaseCollisions(ctx, tx, actor, roles, cmd)
 		if err != nil {
 			return err
 		}
-		if found {
-			return conflict("release natural key (%q, %q, %q) is already registered by %q",
-				cmd.Manifest.Ref.ServerID, cmd.Manifest.Ref.Version, cmd.Manifest.Ref.ToolName, other.ReleaseID)
-		}
-		var otherID string
-		err = tx.QueryRow(ctx, `SELECT release_id FROM capability.releases
-			WHERE capability_type = $1 AND capability_id = $2 AND version = $3`,
-			cmd.Manifest.CapabilityType, cmd.Manifest.CapabilityID, cmd.Manifest.Ref.Version).Scan(&otherID)
-		if err == nil {
-			return conflict("capability (%q, %q, %q) is already registered by %q",
-				cmd.Manifest.CapabilityType, cmd.Manifest.CapabilityID, cmd.Manifest.Ref.Version, otherID)
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
+		if replay {
+			out = other
+			return nil
 		}
 		inserted, err := scanRelease(tx.QueryRow(ctx, insertReleaseSQL,
 			string(cmd.ReleaseID), cmd.Manifest.CapabilityType, cmd.Manifest.CapabilityID,
@@ -84,6 +73,57 @@ func (s *Store) RegisterRelease(ctx context.Context, actor TrustedActor, cmd Reg
 		return Release{}, err
 	}
 	return out, nil
+}
+
+// settleReleaseReplay decides whether an existing Release row found while
+// resolving a RegisterRelease request is a matching replay of the same request
+// (same ReleaseID and request fields) or a conflict.
+func settleReleaseReplay(existing Release, actor TrustedActor, roles []string, cmd RegisterReleaseCommand) (Release, error) {
+	if existing.ReleaseID == cmd.ReleaseID && releaseMatches(existing, actor, roles, cmd) {
+		return existing, nil
+	}
+	return Release{}, conflict("release %q already exists with different request fields", cmd.ReleaseID)
+}
+
+// checkReleaseCollisions runs the natural-key prechecks. A hit carrying the
+// same ReleaseID is a concurrent identical request that committed after the
+// initial release_id lookup, so it is settled as an idempotent replay instead
+// of a conflict. A hit with a different ReleaseID is ErrConflict. Requests
+// that commit after these prechecks are settled by the unique-violation retry.
+func checkReleaseCollisions(ctx context.Context, tx pgx.Tx, actor TrustedActor, roles []string, cmd RegisterReleaseCommand) (Release, bool, error) {
+	ref := cmd.Manifest.Ref
+	existing, found, err := queryRelease(ctx, tx, selectReleaseByNaturalKeySQL, ref.ServerID, ref.Version, ref.ToolName)
+	if err != nil {
+		return Release{}, false, err
+	}
+	if found {
+		if existing.ReleaseID == cmd.ReleaseID {
+			settled, err := settleReleaseReplay(existing, actor, roles, cmd)
+			if err != nil {
+				return Release{}, false, err
+			}
+			return settled, true, nil
+		}
+		return Release{}, false, conflict("release natural key (%q, %q, %q) is already registered by %q",
+			ref.ServerID, ref.Version, ref.ToolName, existing.ReleaseID)
+	}
+	existing, found, err = queryRelease(ctx, tx, selectReleaseByCapabilityVersionSQL,
+		cmd.Manifest.CapabilityType, cmd.Manifest.CapabilityID, ref.Version)
+	if err != nil {
+		return Release{}, false, err
+	}
+	if found {
+		if existing.ReleaseID == cmd.ReleaseID {
+			settled, err := settleReleaseReplay(existing, actor, roles, cmd)
+			if err != nil {
+				return Release{}, false, err
+			}
+			return settled, true, nil
+		}
+		return Release{}, false, conflict("capability (%q, %q, %q) is already registered by %q",
+			cmd.Manifest.CapabilityType, cmd.Manifest.CapabilityID, ref.Version, existing.ReleaseID)
+	}
+	return Release{}, false, nil
 }
 
 // RecordReview appends one ReviewRecord. It requires capability-reviewer; the

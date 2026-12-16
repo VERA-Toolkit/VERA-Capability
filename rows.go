@@ -42,6 +42,8 @@ const (
 		WHERE release_id = $1`
 	selectReleaseByNaturalKeySQL = `SELECT ` + releaseColumns + ` FROM capability.releases
 		WHERE server_id = $1 AND version = $2 AND tool_name = $3`
+	selectReleaseByCapabilityVersionSQL = `SELECT ` + releaseColumns + ` FROM capability.releases
+		WHERE capability_type = $1 AND capability_id = $2 AND version = $3`
 	insertReleaseSQL = `INSERT INTO capability.releases (` + releaseColumns + `)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING ` + releaseColumns

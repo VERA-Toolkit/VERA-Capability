@@ -3,11 +3,13 @@
 package capability_test
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
 	capability "github.com/VERA-Toolkit/VERA-Capability"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -24,6 +26,64 @@ func TestCapabilityPGAppRolePrivileges(t *testing.T) {
 	requireNoError(t, env.migrator.GrantAppRole(ctx, roleName), "GrantAppRole")
 	missing := "cap_missing_role_" + randomHex(6)
 	requireErrorIs(t, env.migrator.GrantAppRole(ctx, missing), capability.ErrInvalidInput, "GrantAppRole unknown role")
+
+	// Ownership rejection: an app role must not own the schema, fact tables or
+	// ledger (owners keep implicit privileges and could disable triggers).
+	ownerCandidate, _ := env.createAppRole()
+	quotedCandidate := pgx.Identifier{ownerCandidate}.Sanitize()
+	var currentUser string
+	requireNoError(t, env.ownerPool.QueryRow(ctx, `SELECT current_user`).Scan(&currentUser), "read current_user")
+	quotedOwner := pgx.Identifier{currentUser}.Sanitize()
+	_, err := env.ownerPool.Exec(ctx, `ALTER SCHEMA capability OWNER TO `+quotedCandidate)
+	requireNoError(t, err, "make candidate own schema for negative test")
+	requireErrorIs(t, env.migrator.GrantAppRole(ctx, ownerCandidate), capability.ErrInvalidInput, "GrantAppRole schema owner")
+	_, err = env.ownerPool.Exec(ctx, `ALTER SCHEMA capability OWNER TO `+quotedOwner)
+	requireNoError(t, err, "restore schema owner")
+
+	_, err = env.ownerPool.Exec(ctx, `GRANT USAGE, CREATE ON SCHEMA capability TO `+quotedCandidate)
+	requireNoError(t, err, "grant candidate DDL privileges for ownership probe")
+	_, err = env.ownerPool.Exec(ctx, `ALTER TABLE capability.revocations OWNER TO `+quotedCandidate)
+	requireNoError(t, err, "make candidate own revocations for negative test")
+	requireErrorIs(t, env.migrator.GrantAppRole(ctx, ownerCandidate), capability.ErrInvalidInput, "GrantAppRole table owner")
+	_, err = env.ownerPool.Exec(ctx, `ALTER TABLE capability.revocations OWNER TO `+quotedOwner)
+	requireNoError(t, err, "restore revocations owner")
+	_, err = env.ownerPool.Exec(ctx, `REVOKE ALL PRIVILEGES ON SCHEMA capability FROM `+quotedCandidate)
+	requireNoError(t, err, "revoke candidate DDL privileges after ownership probe")
+
+	// A role that inherits wider privileges through membership is rejected.
+	// The group holds only a column-level UPDATE on one fact table; the member
+	// has no direct grants, yet the closure check must catch it.
+	groupRole, _ := env.createAppRole()
+	quotedGroup := pgx.Identifier{groupRole}.Sanitize()
+	memberRole, _ := env.createAppRole()
+	quotedMember := pgx.Identifier{memberRole}.Sanitize()
+	t.Cleanup(func() {
+		_, _ = env.ownerPool.Exec(context.Background(), `REVOKE `+quotedGroup+` FROM `+quotedMember)
+	})
+	_, err = env.ownerPool.Exec(ctx, `GRANT UPDATE (scope) ON TABLE capability.grants TO `+quotedGroup)
+	requireNoError(t, err, "grant group role column-level UPDATE on grants")
+	_, err = env.ownerPool.Exec(ctx, `GRANT `+quotedGroup+` TO `+quotedMember)
+	requireNoError(t, err, "add member role to group")
+	requireErrorIs(t, env.migrator.GrantAppRole(ctx, memberRole), capability.ErrInvalidInput, "GrantAppRole member with inherited column UPDATE")
+	var memberUsage bool
+	requireNoError(t, env.ownerPool.QueryRow(ctx, `SELECT has_schema_privilege($1, 'capability', 'USAGE')`, memberRole).Scan(&memberUsage), "check member was not partially provisioned")
+	if memberUsage {
+		t.Fatalf("rejected member role was partially provisioned with schema USAGE")
+	}
+
+	// Direct wider privileges are rejected before any REVOKE/GRANT runs.
+	directRole, _ := env.createAppRole()
+	quotedDirect := pgx.Identifier{directRole}.Sanitize()
+	_, err = env.ownerPool.Exec(ctx, `GRANT DELETE ON TABLE capability.reviews TO `+quotedDirect)
+	requireNoError(t, err, "grant direct role DELETE on reviews")
+	requireErrorIs(t, env.migrator.GrantAppRole(ctx, directRole), capability.ErrInvalidInput, "GrantAppRole role with direct DELETE")
+
+	// Elevated role attributes (BYPASSRLS shown; superuser/CREATEDB/CREATEROLE/
+	// REPLICATION are checked the same way) are rejected.
+	elevatedRole, _ := env.createAppRole()
+	_, err = env.ownerPool.Exec(ctx, `ALTER ROLE `+pgx.Identifier{elevatedRole}.Sanitize()+` BYPASSRLS`)
+	requireNoError(t, err, "set BYPASSRLS on probe role")
+	requireErrorIs(t, env.migrator.GrantAppRole(ctx, elevatedRole), capability.ErrInvalidInput, "GrantAppRole BYPASSRLS role")
 
 	// Privilege catalog: exact privilege set on every capability table.
 	privChecks := []struct {

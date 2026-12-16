@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: Real PostgreSQL acceptance
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          # Ephemeral service credentials for this CI job only; no repository
+          # secret or production credential is involved.
+          POSTGRES_USER: veratest
+          POSTGRES_PASSWORD: veratest_ci_only
+          POSTGRES_DB: veratest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U veratest -d veratest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: off
+      VERA_TEST_PG_DSN: postgres://veratest:veratest_ci_only@127.0.0.1:5432/veratest?sslmode=disable
+      VERA_CAPABILITY_EXPECTED_PASS: "19"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Acceptance must fail closed without VERA_TEST_PG_DSN
+        run: |
+          if env -u VERA_TEST_PG_DSN bash scripts/check.sh >/dev/null 2>&1; then
+            echo "scripts/check.sh passed without VERA_TEST_PG_DSN" >&2
+            exit 1
+          fi
+      - name: gofmt, vet, build and real-PostgreSQL acceptance tests
+        run: bash scripts/check.sh
