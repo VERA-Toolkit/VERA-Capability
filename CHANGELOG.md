@@ -2,6 +2,44 @@
 
 All notable changes to `VERA-Capability` are recorded here.
 
+## [Unreleased] — 2026-12-16 — CA-2 std re-review R1/R2
+
+- **R1 sequence privileges in `GrantAppRole`.** The ownership/privilege
+  closure and post-apply effective-privilege checks now cover every sequence
+  (`relkind='S'`) in schema `capability` using `has_sequence_privilege` for
+  `USAGE`, `SELECT` and `UPDATE`. A target role (or any role in its
+  transitive membership closure) holding any sequence privilege — e.g.
+  `USAGE`/`UPDATE` on `reviews_review_seq_seq`, which would allow
+  `nextval`/`setval` to manipulate `review_seq` — is rejected with
+  `ErrInvalidInput` before any REVOKE/GRANT, and the post-apply verification
+  re-checks the same predicate for the target role. Real-PG regressions:
+  direct sequence `USAGE`, `SELECT`, `UPDATE` probes are rejected with zero
+  partial provisioning and unchanged probe state; a member inheriting
+  sequence `USAGE` through a group is rejected; the clean app role holds no
+  sequence privilege and direct `setval`/`nextval` through its own
+  connection fail with SQLSTATE `42501` while identity INSERT still works.
+- **R2 documentation corrections.** README no longer claims only a superuser
+  can disable triggers: while triggers are enabled even the owner's direct
+  DML is rejected with `42501`, but an owner can `DISABLE`/`DROP` triggers
+  (and a schema/relation/routine owner can alter objects or replace guard
+  functions), so `GrantAppRole` rejects every capability-schema/relation/
+  routine owner and that is the owner boundary. README also aligns "only
+  privileges" with the sequence checks, records the closure scope boundary
+  (explicit `pg_auth_members`; predefined roles and cluster-level
+  capabilities are not enumerated beyond what `has_*` reflects), documents
+  the post-apply rollback guarantee and its non-fault-injected coverage, and
+  states that the `VERA_TEST_PG_DSN` role must be a superuser on a disposable
+  cluster (CREATEDB/CREATEROLE alone are insufficient).
+- **Stronger concurrency evidence (optional review item).**
+  `TestCapabilityPGReviewAppendSerialization` now first appends a review and
+  records the identity sequence state, then while a RecordReview waiter is
+  observed blocked on the per-release advisory lock asserts that both the
+  committed review count and `(last_value, is_called)` of
+  `reviews_review_seq_seq` are unchanged. This catches not only removing the
+  lock but also moving lock acquisition after the INSERT/nextval. CI now also
+  runs a race-enabled real-PostgreSQL step enforcing the same exact
+  PASS/SKIP/FAIL counts.
+
 ## [Unreleased] — 2026-12-16 — CA-2 review fixes (spec + std NO-GO items)
 
 - **M1 concurrency idempotency fix (RegisterRelease).** Natural-key and

@@ -51,3 +51,20 @@ jobs:
           fi
       - name: gofmt, vet, build and real-PostgreSQL acceptance tests
         run: bash scripts/check.sh
+      - name: Race-enabled real-PostgreSQL tests (exact PASS/SKIP/FAIL)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          log="$(mktemp)"
+          set +e
+          go test -race ./... -count=1 -v 2>&1 | tee "$log"
+          status=${PIPESTATUS[0]}
+          set -e
+          pass=$(grep -c -- '--- PASS:' "$log" || true)
+          fail=$(grep -c -- '--- FAIL:' "$log" || true)
+          skip=$(grep -c -- '--- SKIP:' "$log" || true)
+          echo "RACE exit=$status PASS=$pass FAIL=$fail SKIP=$skip"
+          test "$status" -eq 0
+          test "$fail" -eq 0
+          test "$skip" -eq 0
+          test "$pass" -eq "${VERA_CAPABILITY_EXPECTED_PASS:-19}"

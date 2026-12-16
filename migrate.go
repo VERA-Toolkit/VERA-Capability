@@ -272,17 +272,24 @@ func applyMigration(ctx context.Context, conn *pgx.Conn, mig Migration) error {
 //     any role in its transitive membership closure may hold (directly or
 //     inherited, including PUBLIC and column-level grants) CREATE on the
 //     schema, UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER on the four fact
-//     tables, or anything beyond SELECT on the migration ledger. In particular
-//     a role with UPDATE today is rejected rather than "repaired": revoke
-//     stray grants and remove memberships manually before provisioning.
+//     tables, anything beyond SELECT on the migration ledger, or USAGE /
+//     SELECT / UPDATE on any sequence in the schema (e.g. the identity
+//     sequence reviews_review_seq_seq; setval/nextval privileges would let a
+//     role manipulate review_seq). The app role needs no sequence privileges
+//     because identity INSERT works without them. In particular a role with
+//     wider privileges today is rejected rather than "repaired": revoke stray
+//     grants and remove memberships manually before provisioning.
 //  2. REVOKE all direct privileges on those objects from the target role and
 //     grant exactly the contract above.
 //  3. Re-check effective privileges (and the membership closure) inside the
 //     same transaction. Any wider or missing privilege rolls the whole
 //     transaction back and returns an ErrInvalidInput-wrapped error.
 //
-// Identity/serial value access is not granted: inserts into reviews.review_seq
-// work for identity columns without sequence privileges. Run this as the
+// Scope: the membership closure walks explicit pg_auth_members only;
+// PostgreSQL predefined roles and cluster-level capabilities are not expanded
+// beyond what the has_* probes already reflect on capability objects. The
+// migration/owner role owns the schema, relations and routines; a PostgreSQL
+// superuser can always bypass these application-level checks. Run this as the
 // migration/owner role after each migration.
 func (m *Migrator) GrantAppRole(ctx context.Context, appRole string) error {
 	if isBlank(appRole) {
@@ -319,6 +326,50 @@ func (m *Migrator) GrantAppRole(ctx context.Context, appRole string) error {
 }
 
 const appRoleFacts = "capability.releases, capability.reviews, capability.grants, capability.revocations"
+
+// appRoleSequencePrivilegesSQL lists every sequence privilege (USAGE, SELECT,
+// UPDATE) held by the target role or any role in its transitive membership
+// closure on any sequence (relkind='S') in schema capability. The app role
+// needs none of them: identity INSERT works without sequence privileges.
+const appRoleSequencePrivilegesSQL = `
+WITH RECURSIVE closure(roleid) AS (
+    SELECT oid FROM pg_roles WHERE rolname = $1
+    UNION
+    SELECT m.roleid
+      FROM pg_auth_members m
+      JOIN closure c ON m.member = c.roleid
+)
+SELECT r.rolname || ':' || seq.relname || ':' || p.priv
+  FROM closure c
+  JOIN pg_roles r ON r.oid = c.roleid
+  JOIN pg_class seq
+    ON seq.relkind = 'S'
+   AND seq.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'capability')
+  CROSS JOIN LATERAL (
+      VALUES
+        ('USAGE', has_sequence_privilege(r.oid, seq.oid, 'USAGE')),
+        ('SELECT', has_sequence_privilege(r.oid, seq.oid, 'SELECT')),
+        ('UPDATE', has_sequence_privilege(r.oid, seq.oid, 'UPDATE'))
+  ) AS p(priv, held)
+ WHERE p.held
+ ORDER BY 1`
+
+// appRoleEffectiveSequenceSQL is the effective-privilege probe for the target
+// role itself on every sequence in schema capability. Any row it returns is
+// a post-apply verification mismatch: the app role must hold no sequence
+// privilege at all.
+const appRoleEffectiveSequenceSQL = `
+SELECT seq.relname || ':' || p.priv
+  FROM pg_class seq
+  JOIN pg_namespace n ON n.oid = seq.relnamespace AND n.nspname = 'capability'
+  CROSS JOIN LATERAL (
+      VALUES
+        ('USAGE', has_sequence_privilege($1, seq.oid, 'USAGE')),
+        ('SELECT', has_sequence_privilege($1, seq.oid, 'SELECT')),
+        ('UPDATE', has_sequence_privilege($1, seq.oid, 'UPDATE'))
+  ) AS p(priv, held)
+ WHERE seq.relkind = 'S' AND p.held
+ ORDER BY 1`
 
 // appRoleWiderPrivilegesSQL returns every privilege beyond the app-role
 // contract held by the target role or any role in its transitive membership
@@ -484,6 +535,11 @@ func checkNoWiderPrivileges(ctx context.Context, tx pgx.Tx, appRole string) erro
 	if err != nil {
 		return fmt.Errorf("capability: check effective privileges for role %q: %w", appRole, err)
 	}
+	sequenceFound, err := queryStringList(ctx, tx, appRoleSequencePrivilegesSQL, appRole)
+	if err != nil {
+		return fmt.Errorf("capability: check sequence privileges for role %q: %w", appRole, err)
+	}
+	found = append(found, sequenceFound...)
 	if len(found) > 0 {
 		return invalidInput("role %q has or inherits wider privileges than the capability app-role contract allows: %s",
 			appRole, strings.Join(found, ", "))
@@ -499,6 +555,11 @@ func verifyAppRoleEffective(ctx context.Context, tx pgx.Tx, appRole string) erro
 	if err != nil {
 		return fmt.Errorf("capability: verify effective privileges for role %q: %w", appRole, err)
 	}
+	sequenceMismatches, err := queryStringList(ctx, tx, appRoleEffectiveSequenceSQL, appRole)
+	if err != nil {
+		return fmt.Errorf("capability: verify sequence privileges for role %q: %w", appRole, err)
+	}
+	mismatches = append(mismatches, sequenceMismatches...)
 	if len(mismatches) > 0 {
 		return invalidInput("role %q effective privileges do not match the capability app-role contract after REVOKE/GRANT: %s",
 			appRole, strings.Join(mismatches, ", "))

@@ -85,6 +85,52 @@ func TestCapabilityPGAppRolePrivileges(t *testing.T) {
 	requireNoError(t, err, "set BYPASSRLS on probe role")
 	requireErrorIs(t, env.migrator.GrantAppRole(ctx, elevatedRole), capability.ErrInvalidInput, "GrantAppRole BYPASSRLS role")
 
+	// Sequence privileges in the capability schema are never part of the app
+	// role contract: USAGE, SELECT or UPDATE (which would allow nextval/setval
+	// manipulation of review_seq) are rejected before any REVOKE/GRANT, and
+	// the rejected role receives zero grants and keeps its pre-existing state.
+	const reviewSeq = "capability.reviews_review_seq_seq"
+	sequenceProbes := []struct {
+		name      string
+		privilege string
+		sql       string
+	}{
+		{"USAGE", "USAGE", `GRANT USAGE ON SEQUENCE ` + reviewSeq + ` TO `},
+		{"SELECT", "SELECT", `GRANT SELECT ON SEQUENCE ` + reviewSeq + ` TO `},
+		{"UPDATE", "UPDATE", `GRANT UPDATE ON SEQUENCE ` + reviewSeq + ` TO `},
+	}
+	for _, probe := range sequenceProbes {
+		seqRole, _ := env.createAppRole()
+		quotedSeqRole := pgx.Identifier{seqRole}.Sanitize()
+		_, err = env.ownerPool.Exec(ctx, probe.sql+quotedSeqRole)
+		requireNoError(t, err, "grant sequence "+probe.name+" to probe role")
+		requireErrorIs(t, env.migrator.GrantAppRole(ctx, seqRole), capability.ErrInvalidInput, "GrantAppRole role with sequence "+probe.name)
+		var schemaUsage bool
+		requireNoError(t, env.ownerPool.QueryRow(ctx, `SELECT has_schema_privilege($1::name, 'capability', 'USAGE')`, seqRole).Scan(&schemaUsage), "check sequence-privileged role not partially provisioned")
+		if schemaUsage {
+			t.Fatalf("rejected role with sequence %s was partially provisioned with schema USAGE", probe.name)
+		}
+		var stillHeld bool
+		requireNoError(t, env.ownerPool.QueryRow(ctx, `SELECT has_sequence_privilege($1::name, $2::text, $3::text)`, seqRole, reviewSeq, probe.privilege).Scan(&stillHeld), "check rejected role state unchanged")
+		if !stillHeld {
+			t.Fatalf("rejected role with sequence %s had its existing sequence privilege mutated", probe.name)
+		}
+	}
+	// Sequence USAGE inherited through group membership is caught by the
+	// closure probe as well.
+	seqGroup, _ := env.createAppRole()
+	seqMember, _ := env.createAppRole()
+	quotedSeqGroup := pgx.Identifier{seqGroup}.Sanitize()
+	quotedSeqMember := pgx.Identifier{seqMember}.Sanitize()
+	t.Cleanup(func() {
+		_, _ = env.ownerPool.Exec(context.Background(), `REVOKE `+quotedSeqGroup+` FROM `+quotedSeqMember)
+	})
+	_, err = env.ownerPool.Exec(ctx, `GRANT USAGE ON SEQUENCE `+reviewSeq+` TO `+quotedSeqGroup)
+	requireNoError(t, err, "grant group sequence USAGE")
+	_, err = env.ownerPool.Exec(ctx, `GRANT `+quotedSeqGroup+` TO `+quotedSeqMember)
+	requireNoError(t, err, "add member to sequence group")
+	requireErrorIs(t, env.migrator.GrantAppRole(ctx, seqMember), capability.ErrInvalidInput, "GrantAppRole member inheriting sequence USAGE")
+
 	// Privilege catalog: exact privilege set on every capability table.
 	privChecks := []struct {
 		table string
@@ -157,6 +203,29 @@ func TestCapabilityPGAppRolePrivileges(t *testing.T) {
 	}
 	t.Cleanup(appPool.Close)
 	before := env.factSnapshot()
+
+	// Isolated sequence-privilege probes: the clean app role holds none of
+	// USAGE/SELECT/UPDATE on the identity sequence and is denied setval/nextval
+	// through its own connection with SQLSTATE 42501 and no sequence change
+	// (identity INSERT via RecordReview above worked without them).
+	for _, priv := range []string{"USAGE", "SELECT", "UPDATE"} {
+		var held bool
+		requireNoError(t, env.ownerPool.QueryRow(ctx, `SELECT has_sequence_privilege($1::name, 'capability.reviews_review_seq_seq', $2::text)`, roleName, priv).Scan(&held), "check app role sequence "+priv)
+		if held {
+			t.Fatalf("clean app role unexpectedly holds sequence %s", priv)
+		}
+	}
+	var beforeSeq int64
+	requireNoError(t, env.ownerPool.QueryRow(ctx, `SELECT last_value FROM capability.reviews_review_seq_seq`).Scan(&beforeSeq), "read sequence before setval probe")
+	_, err = appPool.Exec(ctx, `SELECT setval('capability.reviews_review_seq_seq', 777)`)
+	requireSQLState(t, err, "42501")
+	_, err = appPool.Exec(ctx, `SELECT nextval('capability.reviews_review_seq_seq')`)
+	requireSQLState(t, err, "42501")
+	var afterSeq int64
+	requireNoError(t, env.ownerPool.QueryRow(ctx, `SELECT last_value FROM capability.reviews_review_seq_seq`).Scan(&afterSeq), "read sequence after setval probe")
+	if afterSeq != beforeSeq {
+		t.Fatalf("sequence last_value changed by rejected app-role calls: %d -> %d", beforeSeq, afterSeq)
+	}
 
 	mutations := []struct {
 		name string

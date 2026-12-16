@@ -218,14 +218,21 @@ influence.
   the existing `RevocationID`, and appends nothing. A Release revocation blocks
   every Grant under that Release; a Grant revocation blocks only that row, so a
   new Grant row can restore access while the old row stays revoked.
-- **DB defence in depth.** All four fact tables reject `UPDATE`, `DELETE` and
-  `TRUNCATE` with SQLSTATE `42501` via `BEFORE` triggers for every role
-  (including the owner). A `BEFORE INSERT` trigger on `reviews` repeats the
-  self-review, digest-binding, source_kind/owner and same-release supersedes
-  checks; a trigger on `revocations` requires the target to exist. The
-  `grants` table has the same self-grant and `sub_key` CHECKs, and migration
-  0002's `reviews_builtin_f4_null` CHECK keeps F4 metadata NULL for builtin
-  reviews.
+- **DB defence in depth — triggers are not an owner boundary.** While the
+  `BEFORE` triggers are enabled, all four fact tables reject direct
+  `UPDATE`, `DELETE` and `TRUNCATE` with SQLSTATE `42501` for both the table
+  owner and any other role (owner direct DML is rejected with triggers
+  enabled; tested). However an owner can `ALTER TABLE ... DISABLE TRIGGER`
+  or `DROP TRIGGER` (and a schema/relation/routine owner can alter tables or
+  replace guard functions), so the trigger is not a boundary against an
+  owner. **The owner boundary is `GrantAppRole`: it rejects any target role
+  that owns the capability schema, any relation or any routine in it**, so
+  the SELECT/INSERT-only app role cannot disable or drop triggers. A
+  `BEFORE INSERT` trigger on `reviews` repeats the self-review,
+  digest-binding, source_kind/owner and same-release supersedes checks; a
+  trigger on `revocations` requires the target to exist. The `grants` table
+  has the same self-grant and `sub_key` CHECKs, and migration 0002's
+  `reviews_builtin_f4_null` CHECK keeps F4 metadata NULL for builtin reviews.
 
 ### Typed errors
 
@@ -234,7 +241,7 @@ All sentinel errors live in `errors.go` and are matched with `errors.Is`;
 
 | Error | Meaning |
 |---|---|
-| `ErrInvalidInput` | Malformed governance command input, or provisioning rejection by `GrantAppRole` (blank required field, bad enum, alias too long, bad/wildcard subject or scope, wrong sub_key, privileged/owner role, ...). Invalid `Authorize` input is the decision reason `capability_input_invalid`, not an error. |
+| `ErrInvalidInput` | Malformed governance command input, or provisioning rejection by `GrantAppRole` (blank required field, bad enum, alias too long, bad/wildcard subject or scope, wrong sub_key, privileged/owner role, direct or inherited wider table/sequence privilege, ...). Invalid `Authorize` input is the decision reason `capability_input_invalid`, not an error. |
 | `ErrConflict` | Reused stable ID or natural key with different request fields |
 | `ErrAlreadyRevoked` | Target already revoked under a different revocation ID (`*AlreadyRevokedError` carries the existing one) |
 | `ErrMissingRole` | Governance actor lacks the command's role |
@@ -323,8 +330,9 @@ and the same-Release supersedes link are enforced at write time by the command
 and the DB trigger. In addition, `Authorize` re-verifies that the effective
 review's reviewer differs from the Release registrant and that its stored
 `release_digest`/`tool_digest` equal the Release's digests; a stored row that
-violates these invariants (possible only after a superuser disables triggers)
-is reported as an error with zero decision, never as an allow
+violates these invariants (possible if an owner disables or drops the guard
+triggers, or a superuser writes directly; the app role must never be an owner
+— see `GrantAppRole`) is reported as an error with zero decision, never as an allow
 (`TestCapabilityPGFailClosed` covers this corruption probe).
 
 ## PostgreSQL schema, migrations and roles
@@ -368,7 +376,18 @@ The migration/owner role runs `Migrator.Up` and `Migrator.GrantAppRole(appRole)`
 
 - `USAGE` on schema `capability` (no `CREATE`);
 - `SELECT, INSERT` on `releases`, `reviews`, `grants`, `revocations`;
-- `SELECT` on `schema_migrations` (used by startup version verification).
+- `SELECT` on `schema_migrations` (used by startup version verification);
+- no privilege on any sequence (`relkind='S'`) in schema `capability`:
+  `USAGE`, `SELECT` and `UPDATE` (e.g. on `reviews_review_seq_seq`, the
+  identity sequence of `reviews.review_seq`) are rejected if held by the
+  target or any role in its membership closure; the app role needs none
+  because identity `INSERT` works without them.
+
+The sequence probe is generic over all `pg_class.relkind='S'` relations in
+schema `capability` (currently only `reviews_review_seq_seq`), so future
+sequences are covered. Direct `nextval`/`setval` through the clean app role's
+own connection is denied with SQLSTATE `42501` (tested), while identity
+`INSERT` keeps working.
 
 Before any change it rejects the target role (with `ErrInvalidInput`) when it:
 
@@ -382,21 +401,38 @@ Before any change it rejects the target role (with `ErrInvalidInput`) when it:
   `CREATE` on the schema; `UPDATE` (including column-level), `DELETE`,
   `TRUNCATE`, `REFERENCES` or `TRIGGER` on the four fact tables; or anything
   beyond `SELECT` (`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`REFERENCES`/
-  `TRIGGER`, including column-level) on `schema_migrations`. The checks use
-  `has_table_privilege`/`has_any_column_privilege`, so ownership, PUBLIC
-  grants, superuser/BYPASSRLS and inherited privileges are included. A role
-  with stray wider privileges is rejected rather than silently "repaired":
-  revoke those grants/remove memberships manually first.
+  `TRIGGER`, including column-level) on `schema_migrations`; or `USAGE`,
+  `SELECT` or `UPDATE` on any sequence in schema `capability`. The checks
+  use `has_table_privilege`/`has_any_column_privilege`/
+  `has_sequence_privilege`, so ownership, PUBLIC grants, superuser/BYPASSRLS
+  and inherited privileges are included. A role with stray wider privileges
+  is rejected rather than silently "repaired": revoke those grants/remove
+  memberships manually first.
 
 It then revokes all direct privileges on those objects from the target role
 and applies the grants above. In the **same transaction** it re-checks the
 target's exact effective privilege set (`SELECT`/`INSERT` true on all four
 fact tables, `SELECT` true on the ledger, `USAGE` true on the schema; every
-other privilege above false) and the membership-closure check. Any missing or
-wider privilege rolls the whole transaction back (no partial provisioning)
-and returns an `ErrInvalidInput`-wrapped error. Real-PG regressions cover a
-non-superuser schema owner, a non-superuser table owner, a member inheriting a
-column-level `UPDATE`, a direct `DELETE` grant and a BYPASSRLS role.
+other privilege above false, and no `USAGE`/`SELECT`/`UPDATE` on any schema
+sequence) and the membership-closure check (including sequence privileges).
+Any missing or wider privilege rolls the whole transaction back (no partial
+provisioning) and returns an `ErrInvalidInput`-wrapped error. Real-PG
+regressions cover a non-superuser schema owner, a non-superuser table owner,
+a member inheriting a column-level `UPDATE`, direct `DELETE`, sequence
+`USAGE`/`SELECT`/`UPDATE` (direct and inherited), and a BYPASSRLS role.
+
+Scope and post-apply rollback: the recursive closure follows explicit
+`pg_auth_members` edges only. PostgreSQL **predefined roles and cluster-level
+capabilities are not enumerated by the closure** beyond what the `has_*`
+probes already reflect on the probed capability objects; keep the app role a
+dedicated plain LOGIN role with no predefined-role memberships and no elevated
+attributes. A PostgreSQL superuser can always bypass these application-level
+checks. The post-apply verification (effective privileges of the target plus
+the closure re-check) runs in the same transaction as REVOKE/GRANT; any error
+returned from the `pgx.BeginFunc` callback rolls back every privilege change,
+so partial provisioning cannot commit. That failure path is covered by the
+single-transaction structure and the verifier SQL probes rather than by an
+injected end-to-end fault (there is no test hook inside the transaction).
 
 The four fact tables remain append-only by privilege and by trigger. Identity
 `review_seq` inserts work for the app role without sequence grants (PostgreSQL
@@ -416,7 +452,9 @@ CREATE ROLE vera_capability_app LOGIN PASSWORD '<secret from your secret store>'
 `Open` and all five governance commands plus `Authorize` are exercised through
 a real login role holding only those grants by
 `TestCapabilityPGAppRolePrivileges`; the same test exercises the ownership,
-membership and role-attribute rejections.
+membership, sequence-privilege and role-attribute rejections, and verifies
+the clean app role holds no sequence privilege and is denied direct
+`setval`/`nextval`.
 
 ## Testing
 
@@ -427,8 +465,9 @@ run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
 DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 19
 `--- PASS:` lines (17 top-level tests + 2 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
-strict script against a PostgreSQL 16 service and also asserts that invoking
-it without a DSN fails.
+strict script against a PostgreSQL 16 service, asserts that invoking it
+without a DSN fails, and runs a race-enabled real-PostgreSQL step
+(`CGO_ENABLED=1 go test -race`) with the same exact PASS/SKIP/FAIL counts.
 
 ```sh
 export VERA_TEST_PG_DSN='postgres://<admin-user>:<password>@<host>:<port>/<existing-db>?sslmode=disable'
@@ -437,12 +476,15 @@ go test ./... -count=1 -v                 # raw suite; PG tests SKIP without DSN
 bash scripts/check.sh --unit              # opt-in DB-free quick check (not acceptance)
 ```
 
-- The DSN must be a `postgres://` URL. The role needs `CREATEDB` and
-  `CREATEROLE`: every test creates its own uniquely named temporary database
-  (`template0`), migrates it with the real migrator, creates/opens stores, then
-  drops the database; the app-role test also creates a temporary login role
-  with a random password and drops it (with `DROP OWNED BY`) at cleanup. No
-  credentials are committed or hardcoded in tests or docs.
+- The DSN must be a `postgres://` URL. **Its role must be a superuser** (for
+  the disposable local/CI PostgreSQL instance, e.g. the `POSTGRES_USER` of the
+  service container): tests create and drop uniquely named temporary databases
+  (`template0`) and cluster-wide temporary LOGIN roles with random passwords,
+  transfer ownership of the capability schema/table to non-superuser probe
+  roles, `ALTER ROLE ... BYPASSRLS`, grant sequence privileges and disable
+  triggers in the corruption-probe test. `CREATEDB`/`CREATEROLE` alone are
+  not sufficient. Never point `VERA_TEST_PG_DSN` at a shared or production
+  cluster. No credentials are committed or hardcoded in tests or docs.
 - Each test is isolated to its private database, so tests are safe to run
   repeatedly and in parallel packages.
 - The tests were run on PostgreSQL 16.16 (container `vera-pg-ej1`, published on
@@ -458,7 +500,7 @@ Tests in this repository:
 | `TestCapabilityPGAppendOnlyAndImmutability` | owner + trigger and app-role privilege rejection of UPDATE/DELETE/TRUNCATE (SQLSTATE 42501), zero row change, natural-key conflicts, alias change only through a new Release, old rows preserved, alias bound |
 | `TestCapabilityPGReviewSeqOrder` | reviewed_at rollback/same instant cannot beat review_seq, rejected/approved transitions, concurrent appends produce strictly increasing unique review_seq and the max-seq row is effective |
 | `TestCapabilityPGConcurrentSameRequestIdempotency` | M1 regressions: 24 rounds × 8 concurrent identical RegisterRelease requests all succeed with identical original receipts and one row per release; 4 rounds × 8 different-ID same-natural-key requests give exactly one winner and `ErrConflict` losers; concurrent identical RecordReview/Grant/RevokeGrant/RevokeRelease all succeed with original receipt/one row; concurrent distinct revocation IDs for one Grant give one winner and `*AlreadyRevokedError` losers carrying that ID |
-| `TestCapabilityPGReviewAppendSerialization` | deterministic lock check: another transaction holds the same Release advisory xact lock; `pg_stat_activity` observes RecordReview blocked on the advisory lock, zero reviews inserted while the holder is open; after commit it completes with a positive seq and the next append gets a strictly higher seq (fails if the lock is removed) |
+| `TestCapabilityPGReviewAppendSerialization` | deterministic lock check: another transaction holds the same Release advisory xact lock; `pg_stat_activity` observes RecordReview blocked on the advisory lock; while blocked no new review row is committed AND the identity sequence state (`last_value`, `is_called`) is unchanged (so removing the lock or moving it after INSERT/nextval fails); after commit it completes with a seq above the prior review and the next append gets a strictly higher seq |
 | `TestCapabilityPGReviewEffectiveSeqNotCommitOrder` | deterministic delayed-commit check in both verdict orientations: low-seq row commits after the high-seq row already committed; effective review/Authorize stays on max `review_seq` and never regresses to the late-committed lower seq |
 | `TestCapabilityPGRoleSeparationAndSelfGrant` | every command's role gate, self-review, actor/role self-grant command rejection, DB CHECK rejection of raw self-grant rows, direct-SQL self-review/digest/sub_key/wildcard rejection, independent grantor and role-subject grant |
 | `TestCapabilityPGIdempotentCommands` | all five commands: same ID+fields replay returns original receipts/zero rows, changed field/actor/roles conflict; canonical role-set replay; different ReleaseID/natural key conflicts; different revocation ID reports `AlreadyRevokedError` with existing ID |
@@ -469,27 +511,31 @@ Tests in this repository:
 | `TestCapabilityPGConcurrentRevokeVisibility` | uncommitted revocation/review invisible until commit, precheck allow then revocation before admission denies next read, concurrent Authorize during release revocation sees only the old allow state or new release_revoked (never allow after revoked), no stale cache |
 | `TestCapabilityPGMigrationAndSchemaCheck` | fresh DB missing schema; both migrations applied with exact names; no agent schema; table list; ledger future/empty row, renamed ledger row and missing `grants` table all rejected by `Open` (`ErrSchemaVersionMismatch`/`ErrSchemaMissing`); second Migrate no-op |
 | `TestCapabilityPGMigrationSerializes` | concurrent Migrate serializes to one application of every embedded migration and one ledger row per migration; embedded migrations ordered/current |
-| `TestCapabilityPGAppRolePrivileges` | `GrantAppRole` rejects non-superuser schema owner, non-superuser table owner, a member inheriting column-level UPDATE, a direct DELETE grant and a BYPASSRLS role (zero partial provisioning); catalog privilege checks; app-role Open + full lifecycle + revocation; app-role UPDATE/DELETE/TRUNCATE/DDL/ledger writes rejected with 42501 and zero changes; owner trigger rejection |
+| `TestCapabilityPGAppRolePrivileges` | `GrantAppRole` rejects non-superuser schema owner, non-superuser table owner, a member inheriting column-level UPDATE, a direct DELETE grant, direct sequence USAGE/SELECT/UPDATE (zero partial provisioning and unchanged probe state), a member inheriting sequence USAGE, and a BYPASSRLS role; catalog privilege checks (including no sequence privileges for the clean app role); app-role Open + full lifecycle + revocation; app-role UPDATE/DELETE/TRUNCATE/DDL/ledger writes and `setval`/`nextval` rejected with 42501 and zero fact/sequence change; owner trigger rejection while triggers are enabled |
 | `TestPublicValidationWithoutDatabase` | blank DSN validation, sub_key helper and first-slice constants |
 
 Last recorded run (2026-12-16, Windows host, Go 1.27.5 toolchain for the
 `go 1.27.4` module, PostgreSQL 16.16):
 
 - `go test ./... -count=1 -v` with `VERA_TEST_PG_DSN` set:
-  `PASS`, `ok github.com/VERA-Toolkit/VERA-Capability 13.448s`, 19
+  `PASS`, `ok github.com/VERA-Toolkit/VERA-Capability 38.303s`, 19
   `--- PASS` lines (17 top-level tests, 2 subtests), 0 `FAIL`, 0 `SKIP`.
 - `CGO_ENABLED=1 go test -race ./... -count=1 -v` with the same DSN: `PASS`,
-  `ok ... 20.586s`, 19 `PASS`, 0 `FAIL`, 0 `SKIP`, exit 0.
+  `ok ... 32.633s`, 19 `PASS`, 0 `FAIL`, 0 `SKIP`, exit 0.
 - `gofmt -l .` empty; `go vet ./...` clean; `go build ./...` clean.
 - `bash scripts/check.sh` with `VERA_TEST_PG_DSN` set: exit 0,
-  `ACCEPTANCE PASS: exit=0 PASS=19 SKIP=0 FAIL=0` (`ok ... 11.560s`).
+  `ACCEPTANCE PASS: exit=0 PASS=19 SKIP=0 FAIL=0` (`ok ... 16.221s`).
   Without the DSN: exit 2, `ACCEPTANCE FAILED: VERA_TEST_PG_DSN is required`.
   `bash scripts/check.sh --unit` (no DSN, opt-in): exit 0,
   `UNIT MODE (not acceptance evidence): exit=0 PASS=1 FAIL=0 SKIP=16`.
-- Mutation check: with the `lockReviewAppend` call disabled, the targeted
-  `TestCapabilityPGReviewAppendSerialization` fails with
-  "RecordReview did not block on the per-release advisory lock" (exit 1);
-  the file was restored byte-identically (SHA-256 checked) before the final
+- Mutation checks on `TestCapabilityPGReviewAppendSerialization`: with the
+  `lockReviewAppend` call disabled, it fails with "RecordReview did not block
+  on the per-release advisory lock" (exit 1). With the lock call moved to
+  after `insertReviewRow` (so INSERT/nextval happened before acquiring the
+  lock), it fails with "review identity sequence advanced while RecordReview
+  was blocked on the advisory lock: (last_value=1,is_called=true) ->
+  (last_value=2,is_called=true)" (exit 1). Both mutations were reverted from
+  backups; the restored file was SHA-256 verified identical before the final
   runs above.
 
 No coverage percentage is claimed; the tests above are the evidence. Real-PG
@@ -570,29 +616,46 @@ None of the items below is claimed as frozen owner/ADR text.
    - Reviews are also protected by a `BEFORE INSERT` trigger for self-review,
      digest binding, source_kind/owner and same-Release supersedes (beyond the
      command checks). Append-only `UPDATE`/`DELETE`/`TRUNCATE` triggers raise
-     SQLSTATE `42501` for every role including the owner.
+     SQLSTATE `42501` for every role including the owner while the triggers
+     are enabled. An owner can disable or drop triggers (and owners can alter
+     tables or replace guard functions), so triggers are not an owner
+     boundary; `GrantAppRole` rejects every capability-schema/relation/
+     routine owner to keep the app role unable to do so.
    - Authority timestamps (`registered_at`, `reviewed_at`, `granted_at`,
      `revoked_at`, `ObservedAt`) and `valid_until` are normalized to UTC and
      truncated to microseconds (PostgreSQL precision); `valid_until` is
      half-open. The clock is injected via `WithClock` (default `time.Now`).
    - An unknown/malformed stored verdict encountered by `Authorize` is an error
      (zero decision), never an allow.
-6. **App role details and provisioning hardening.** The app role is granted
-   only the privileges listed above; the migration/owner role is the DSN used
-   for `Migrate` and `GrantAppRole`. `GrantAppRole` validates, in one
-   transaction, that the target role exists, is a plain non-privileged role
-   (no SUPERUSER/BYPASSRLS/CREATEDB/CREATEROLE/REPLICATION), owns no schema,
-   relation or routine in `capability`, and neither it nor any role in its
-   transitive membership closure holds wider privileges (including inherited,
-   column-level and PUBLIC grants); it then REVOKEs/GRANTs and re-checks the
-   exact effective privilege set and closure, rolling everything back on any
-   mismatch. A role that already carries stray wider privileges is rejected,
-   not repaired; clean it up manually first. Tests create temporary LOGIN
-   roles (random passwords) so the privilege model and the owner/member/
-   attribute rejections are exercised through real non-superuser connections.
-   Production credential/role provisioning is deployment-owned; no admin DSN
-   is stored in this repository. The integration test harness requires
-   `CREATEDB` and `CREATEROLE` from the `VERA_TEST_PG_DSN` role.
+6. **App role details and provisioning hardening.** The app role holds **only**
+   the privileges listed above: `USAGE` on schema `capability`, `SELECT` and
+   `INSERT` on the four fact tables, and `SELECT` on `schema_migrations`. It
+   holds no `CREATE` on the schema and **no `USAGE`/`SELECT`/`UPDATE` on any
+   sequence in the schema** (all sequence privileges are rejected for the
+   target and its membership closure; identity `INSERT` needs none). The
+   migration/owner role is the DSN used for `Migrate` and `GrantAppRole`.
+   `GrantAppRole` validates, in one transaction, that the target role exists,
+   is a plain non-privileged role (no SUPERUSER/BYPASSRLS/CREATEDB/CREATEROLE/
+   REPLICATION), owns no schema, relation or routine in `capability`, and
+   neither it nor any role in its transitive membership closure holds wider
+   privileges (including inherited, column-level, PUBLIC and sequence
+   privileges); it then REVOKEs/GRANTs and re-checks the exact effective
+   privilege set and closure, rolling everything back on any mismatch. The
+   closure walk covers explicit `pg_auth_members` only; PostgreSQL predefined
+   roles and cluster-level capabilities are outside that walk beyond what the
+   `has_*` probes reflect on capability objects, and a PostgreSQL superuser
+   can always bypass these checks. A role that already carries stray wider
+   privileges is rejected, not repaired; clean it up manually first. Tests
+   create temporary LOGIN roles (random passwords) so the privilege model and
+   the owner/member/sequence/attribute rejections are exercised through real
+   non-superuser connections. Production credential/role provisioning is
+   deployment-owned; no admin DSN is stored in this repository. **The
+   integration test harness requires the `VERA_TEST_PG_DSN` role to be a
+   superuser** on a disposable local/CI PostgreSQL instance (it creates/drops
+   temp databases and cluster-wide temp roles, transfers ownership,
+   `ALTER ROLE ... BYPASSRLS`, grants sequence privileges and disables
+   triggers in a corruption probe); `CREATEDB`/`CREATEROLE` alone are not
+   sufficient.
 7. **Not implemented (by CA-2 scope / not claimed).** Agent-side builtin adapter
    and manifest/digest projection, runtime wiring and `VERA_AGENT_CAPABILITY_MODE`
    startup switch (CA-3), direct HTTP route guard, composition-root seed/CLI,

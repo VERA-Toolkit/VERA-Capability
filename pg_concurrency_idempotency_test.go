@@ -260,10 +260,12 @@ func TestCapabilityPGConcurrentSameRequestIdempotency(t *testing.T) {
 
 // TestCapabilityPGReviewAppendSerialization deterministically checks the
 // ordering point: a RecordReview transaction blocks on the per-Release
-// advisory lock before inserting its row / taking a review_seq. While another
-// transaction holds that lock, no review row appears; after the holder
-// commits (releasing the lock), the waiting append completes and the next
-// append receives a higher review_seq.
+// advisory lock before inserting its row and before allocating a review_seq.
+// While another transaction holds that lock, no review row appears AND the
+// identity sequence state (last_value, is_called) is unchanged, so moving the
+// lock after the INSERT/nextval also fails this test. After the holder commits
+// (releasing the lock), the waiting append completes and the next append
+// receives a higher review_seq.
 func TestCapabilityPGReviewAppendSerialization(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := env.ctx()
@@ -275,6 +277,16 @@ func TestCapabilityPGReviewAppendSerialization(t *testing.T) {
 		ReleaseID: "rel-lock", Manifest: manifest,
 	})
 	requireNoError(t, err, "register lock release")
+	firstReview := env.recordReview(defaultReviewCmd("rev-lock-first", rel))
+	readSequenceState := func() (int64, bool) {
+		var lastValue int64
+		var isCalled bool
+		err := env.ownerPool.QueryRow(ctx,
+			`SELECT last_value, is_called FROM capability.reviews_review_seq_seq`).Scan(&lastValue, &isCalled)
+		requireNoError(t, err, "read review identity sequence state")
+		return lastValue, isCalled
+	}
+	beforeLast, beforeCalled := readSequenceState()
 
 	tx, err := env.ownerPool.Begin(ctx)
 	requireNoError(t, err, "begin lock-holder transaction")
@@ -290,7 +302,8 @@ func TestCapabilityPGReviewAppendSerialization(t *testing.T) {
 	}()
 
 	// Wait until the RecordReview backend is visibly blocked on an advisory
-	// lock, then confirm no row was inserted while the lock holder is open.
+	// lock, then confirm no row was inserted and no review_seq was allocated
+	// while the lock holder is open.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		var waiting int
@@ -306,27 +319,32 @@ func TestCapabilityPGReviewAppendSerialization(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := env.count("reviews"); got != 0 {
-		t.Fatalf("reviews inserted while another transaction held the release append lock: count = %d", got)
+	if got := env.count("reviews"); got != 1 {
+		t.Fatalf("committed reviews while waiter blocked = %d, want 1 (only rev-lock-first)", got)
+	}
+	blockedLast, blockedCalled := readSequenceState()
+	if blockedLast != beforeLast || blockedCalled != beforeCalled {
+		t.Fatalf("review identity sequence advanced while RecordReview was blocked on the advisory lock: (last_value=%d,is_called=%t) -> (last_value=%d,is_called=%t); the lock must be acquired before any sequence allocation",
+			beforeLast, beforeCalled, blockedLast, blockedCalled)
 	}
 
 	requireNoError(t, tx.Commit(ctx), "commit lock holder")
-	var first raceOutcome[capability.ReviewRecord]
+	var waiting raceOutcome[capability.ReviewRecord]
 	select {
-	case first = <-submitted:
+	case waiting = <-submitted:
 	case <-time.After(10 * time.Second):
 		t.Fatalf("waiting RecordReview did not complete after the lock holder committed")
 	}
-	requireNoError(t, first.err, "waiting RecordReview")
-	if first.value.ReviewSeq <= 0 {
-		t.Fatalf("waiting review seq = %d, want a positive identity value", first.value.ReviewSeq)
+	requireNoError(t, waiting.err, "waiting RecordReview")
+	if waiting.value.ReviewSeq <= firstReview.ReviewSeq {
+		t.Fatalf("waiting review seq = %d, want > first review seq %d", waiting.value.ReviewSeq, firstReview.ReviewSeq)
 	}
 
-	// The next append runs only after the first RecordReview returned (that is,
-	// after its commit) and must receive a strictly higher review_seq.
-	second := env.recordReview(defaultReviewCmd("rev-lock-after", rel))
-	if second.ReviewSeq <= first.value.ReviewSeq {
-		t.Fatalf("review appended after commit has seq %d, want > %d", second.ReviewSeq, first.value.ReviewSeq)
+	// The next append runs only after the waiting RecordReview returned (that
+	// is, after its commit) and must receive a strictly higher review_seq.
+	third := env.recordReview(defaultReviewCmd("rev-lock-after", rel))
+	if third.ReviewSeq <= waiting.value.ReviewSeq {
+		t.Fatalf("review appended after commit has seq %d, want > %d", third.ReviewSeq, waiting.value.ReviewSeq)
 	}
 	dec := env.mustAuthorize(runtimeCaller(), manifest.Ref, capability.ToolSubKey("read_file"))
 	checkDecision(t, dec, false, contracts.AuthorizationReasonGrantMissing, "rel-lock", "rev-lock-after", "")
