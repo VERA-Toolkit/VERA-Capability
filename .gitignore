@@ -1,0 +1,7 @@
+# local evidence and build outputs (never commit credentials or logs)
+.evidence/
+.env
+*.exe
+*.test
+*.out
+coverage.out
