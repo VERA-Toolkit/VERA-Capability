@@ -37,6 +37,7 @@ func WithClock(clock func() time.Time) Option {
 type Store struct {
 	pool  *pgxpool.Pool
 	clock func() time.Time
+	audit AuditSink
 }
 
 var _ Authority = (*Store)(nil)
@@ -105,10 +106,20 @@ func (s *Store) CheckSchema(ctx context.Context) error {
 		to_regclass('capability.releases') IS NOT NULL,
 		to_regclass('capability.reviews') IS NOT NULL,
 		to_regclass('capability.grants') IS NOT NULL,
-		to_regclass('capability.revocations') IS NOT NULL`
+		to_regclass('capability.revocations') IS NOT NULL,
+		to_regclass('capability.skill_releases') IS NOT NULL,
+		to_regclass('capability.skill_reviews') IS NOT NULL,
+		to_regclass('capability.skill_grants') IS NOT NULL,
+		to_regclass('capability.skill_revocations') IS NOT NULL,
+		to_regclass('capability.skill_audit_outbox') IS NOT NULL,
+		to_regclass('capability.skill_audit_delivered') IS NOT NULL`
 	var haveLedger, haveReleases, haveReviews, haveGrants, haveRevocations bool
+	var haveSkillReleases, haveSkillReviews, haveSkillGrants, haveSkillRevocations bool
+	var haveSkillOutbox, haveSkillDelivered bool
 	if err := s.pool.QueryRow(ctx, objectsSQL).Scan(
-		&haveLedger, &haveReleases, &haveReviews, &haveGrants, &haveRevocations); err != nil {
+		&haveLedger, &haveReleases, &haveReviews, &haveGrants, &haveRevocations,
+		&haveSkillReleases, &haveSkillReviews, &haveSkillGrants, &haveSkillRevocations,
+		&haveSkillOutbox, &haveSkillDelivered); err != nil {
 		return fmt.Errorf("capability: check schema objects: %w", err)
 	}
 	var missing []string
@@ -126,6 +137,24 @@ func (s *Store) CheckSchema(ctx context.Context) error {
 	}
 	if !haveRevocations {
 		missing = append(missing, "capability.revocations")
+	}
+	if !haveSkillReleases {
+		missing = append(missing, "capability.skill_releases")
+	}
+	if !haveSkillReviews {
+		missing = append(missing, "capability.skill_reviews")
+	}
+	if !haveSkillGrants {
+		missing = append(missing, "capability.skill_grants")
+	}
+	if !haveSkillRevocations {
+		missing = append(missing, "capability.skill_revocations")
+	}
+	if !haveSkillOutbox {
+		missing = append(missing, "capability.skill_audit_outbox")
+	}
+	if !haveSkillDelivered {
+		missing = append(missing, "capability.skill_audit_delivered")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%w: missing %s", ErrSchemaMissing, strings.Join(missing, ", "))

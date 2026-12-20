@@ -411,11 +411,12 @@ func TestCapabilityPGMigrationAndSchemaCheck(t *testing.T) {
 
 	first, err := capability.Migrate(ctx, db.dsn)
 	requireNoError(t, err, "first Migrate")
-	if first.PreviousVersion != 0 || first.Version != capability.SchemaVersion || len(first.Applied) != 2 {
+	if first.PreviousVersion != 0 || first.Version != capability.SchemaVersion || len(first.Applied) != 3 {
 		t.Fatalf("first MigrationResult = %+v", first)
 	}
 	if first.Applied[0].Version != 1 || first.Applied[0].Name != "capability_schema" ||
-		first.Applied[1].Version != 2 || first.Applied[1].Name != "builtin_review_f4_null" {
+		first.Applied[1].Version != 2 || first.Applied[1].Name != "builtin_review_f4_null" ||
+		first.Applied[2].Version != 3 || first.Applied[2].Name != "skill_support" {
 		t.Fatalf("first applied migrations = %+v", first.Applied)
 	}
 	second, err := capability.Migrate(ctx, db.dsn)
@@ -440,7 +441,8 @@ func TestCapabilityPGMigrationAndSchemaCheck(t *testing.T) {
 	}
 	requireNoError(t, rows.Err(), "list capability tables")
 	rows.Close()
-	wantTables := []string{"grants", "releases", "reviews", "revocations", "schema_migrations"}
+	wantTables := []string{"grants", "releases", "reviews", "revocations", "schema_migrations",
+		"skill_audit_delivered", "skill_audit_outbox", "skill_grants", "skill_releases", "skill_reviews", "skill_revocations"}
 	if !reflect.DeepEqual(tables, wantTables) {
 		t.Fatalf("capability tables = %v, want %v", tables, wantTables)
 	}

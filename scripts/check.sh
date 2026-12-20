@@ -23,7 +23,7 @@ for arg in "$@"; do
   esac
 done
 
-EXPECTED_PASS="${VERA_CAPABILITY_EXPECTED_PASS:-19}"
+EXPECTED_PASS="${VERA_CAPABILITY_EXPECTED_PASS:-49}"
 
 if [[ "$mode" == acceptance && -z "${VERA_TEST_PG_DSN:-}" ]]; then
   printf 'ACCEPTANCE FAILED: VERA_TEST_PG_DSN is required; real PostgreSQL is the only acceptance backend.\n' >&2

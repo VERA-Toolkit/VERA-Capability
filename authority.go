@@ -20,16 +20,26 @@ const (
 
 // First-slice closed values and binding rules.
 const (
-	// CapabilityTypeTool is the only capability_type accepted by this slice.
+	// CapabilityTypeTool is the builtin tool capability type.
 	CapabilityTypeTool = "tool"
-	// SourceKindBuiltin is the only source_kind accepted by this slice.
+	// CapabilityTypeSkill is the SL2-b skill release capability type.
+	CapabilityTypeSkill = "skill"
+	// SourceKindBuiltin is the only source_kind accepted for builtin tools.
 	SourceKindBuiltin = "builtin"
+	// SourceKindLocal is the controlled local-asset source_kind accepted for
+	// skill releases in the SL2-b first slice.
+	SourceKindLocal = "local"
 	// SubKeyPrefix is prepended to a tool name to form the exact sub_key
 	// ("tool:<tool_name>"). The DB CHECK grants_sub_key_exact pins the same rule.
 	SubKeyPrefix = "tool:"
 	// MaxRevocationReasonBytes bounds Revocation.Reason. A reason must also
 	// contain at least one non-whitespace character.
 	MaxRevocationReasonBytes = 1024
+	// MaxSkillSubjectBytes and MaxSkillScopeBytes bound skill grant subjects
+	// and scopes (byte length, non-blank and wildcard-free). The DB CHECK
+	// constraints pin the same bounds for skill_grants.
+	MaxSkillSubjectBytes = 255
+	MaxSkillScopeBytes   = 1024
 )
 
 // TrustedActor aliases the CA-1 contracts type. The module must not declare a
@@ -39,6 +49,11 @@ type TrustedActor = contracts.TrustedActor
 
 // ToolSubKey returns the exact first-slice sub_key for a tool name.
 func ToolSubKey(toolName string) string { return SubKeyPrefix + toolName }
+
+// SkillSubKey returns the version-level sub_key of a skill release. The tool
+// contract keeps ToolSubKey unchanged; skill authorization/lookup uses
+// AuthorizeSkill with this empty sub_key.
+func SkillSubKey() string { return "" }
 
 // Authority is the full capability authority surface. Runtime code must be
 // given only contracts.CapabilityAuthorizer; the governance methods are for
@@ -64,6 +79,10 @@ type ReleaseManifest struct {
 	SourceKind     string                      `json:"source_kind"`
 	Owner          string                      `json:"owner"`
 	DisplayAlias   string                      `json:"display_alias,omitempty"`
+	// Skill is the immutable content/provenance/scan manifest of a type=skill
+	// release. The legacy tool releases table never stores it; Skill facts live
+	// in the additive capability.skill_releases table.
+	Skill *contracts.SkillManifest `json:"skill,omitempty"`
 }
 
 // RegisterReleaseCommand appends one Release. ReleaseID is the caller-owned

@@ -3,7 +3,7 @@ module github.com/VERA-Toolkit/VERA-Capability
 go 1.27.4
 
 require (
-	github.com/VERA-Toolkit/VERA-Core v0.0.0-20261216071849-6a0e52c57f11
+	github.com/VERA-Toolkit/VERA-Core v0.0.0-20261220042833-654d516401db
 	github.com/jackc/pgx/v5 v5.13.0
 )
 

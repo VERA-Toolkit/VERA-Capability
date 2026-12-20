@@ -109,6 +109,9 @@ func validateReleaseCommand(cmd RegisterReleaseCommand) error {
 	if m.SourceKind != SourceKindBuiltin {
 		return invalidInput("source_kind must be %q", SourceKindBuiltin)
 	}
+	if m.Skill != nil {
+		return invalidInput("skill manifest must be nil for tool releases")
+	}
 	if isBlank(m.Owner) {
 		return invalidInput("owner is required")
 	}

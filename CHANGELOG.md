@@ -2,6 +2,63 @@
 
 All notable changes to `VERA-Capability` are recorded here.
 
+## [Unreleased] — 2026-12-19 — Skill governance hardening
+
+- **Non-destructive rollback lock ordering.** `rollback/0003_skill_support_rollback.sql`
+  now runs in one explicit transaction and takes `ACCESS EXCLUSIVE` locks on
+  the six additive tables before the non-empty checks, holding them through all
+  drops and the ledger delete. Concurrent writers are blocked; a fact that
+  committed first is seen and refuses rollback (`2BP01`), while a rollback that
+  locks first completes and the blocked writer fails rather than losing a
+  committed fact. Tests cover both orderings.
+- **Real app-role verification and bidirectional concurrency.** Rollback and
+  re-upgrade tests use a real LOGIN app role granted through `GrantAppRole`
+  (never only the owner) to verify v2/v3 permissions and operations. Added
+  concurrent tool↔skill review/grant/revocation conflict tests requiring one
+  winner and a specific `ErrConflict` (or already-revoked) loser.
+- **Audit denial propagation and legacy CLI guard.** Governance early/role
+  denials now emit metadata-only `skill_*_denied` events and join audit errors
+  instead of swallowing them; `SkillGrantExists` supports explicit rejection
+  of skill grant targets by the legacy tool governance CLI.
+- **Documented counts.** `scripts/check.sh` default expected PASS count synced
+  to the real verbose manifest count `49` (42 top-level + 7 subtests), and the
+  README last-recorded-run block updated; fixed integer, no dynamic
+  self-proof.
+
+## [Unreleased] — 2026-12-19 — Skill governance and authorization
+
+- **Unified Authorize entry / visible catalog.** `Store.Authorize` keeps the
+  v2 tool decision unchanged for a non-empty `sub_key` and routes the empty
+  version-level skill `sub_key` to the exact skill authorization decision when
+  a skill release owns the natural key; `AuthorizeSkill` remains a
+  compatibility wrapper. `ListVisibleSkills`/`GetVisibleSkill` expose only
+  approved, unexpired, unrevoked releases with a current active grant for the
+  caller's exact subject/roles and scope; `GetSkillRelease` now requires the
+  exact four-field identity including digest.
+- **Cross-table identity collision guards.** Additive BEFORE INSERT guards on
+  both tool and skill tables reject cross-table `release_id`, natural key,
+  `review_id`, `grant_id` and `revocation_id` collisions under shared
+  transaction advisory locks (concurrent tool/skill registration has one
+  winner). Original v2 tables/constraints/functions/rows and normal old-tool
+  behavior are unchanged; the additive guards are removed by rollback.
+- **Durable audit intent + unified audit sink.** Skill governance requires a
+  `contracts.AuditSink` (`ErrAuditSinkRequired`, zero writes when absent);
+  successful facts and metadata-only `skill_audit_outbox` intents commit in one
+  transaction, `FlushSkillAudit` idempotently delivers with a deterministic
+  event id/created_at and appends `skill_audit_delivered` receipts, and
+  immediate delivery failure returns `ErrAuditDeliveryPending` with durable
+  pending intent. Denied governance attempts emit metadata-only denial events.
+  Skill grant subject/scope are bounded (255/1024 bytes) in validation and DB
+  checks.
+- **Non-destructive rollback and dynamic GrantAppRole.** The rollback script
+  refuses with SQLSTATE `2BP01` when any skill fact/outbox row exists and
+  deletes nothing; empty-skill rollback restores the v2 structure and removes
+  additive guards. `GrantAppRole` discovers the tables present in the current
+  schema, so v2 rollback and v3 re-upgrade both provision/verify exactly.
+- **Candidate status.** All above remain candidates pending independent review
+  and owner approval; the maintenance CLI skill governance commands reject with
+  zero writes when no trusted operator binding is injected.
+
 ## [Unreleased] — 2026-12-16 — CA-2 std re-review R1/R2
 
 - **R1 sequence privileges in `GrantAppRole`.** The ownership/privilege

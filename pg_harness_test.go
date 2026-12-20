@@ -172,6 +172,31 @@ type testEnv struct {
 	clock    *testClock
 	store    *capability.Store
 	migrator *capability.Migrator
+	audit    *recordingAudit
+}
+
+// recordingAudit is an in-memory contracts.AuditSink for capability tests. It
+// records metadata events only and can be switched to fail for fault tests.
+type recordingAudit struct {
+	mu     sync.Mutex
+	events []capability.AuditEvent
+	fail   error
+}
+
+func (a *recordingAudit) Emit(_ context.Context, event capability.AuditEvent) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fail != nil {
+		return a.fail
+	}
+	a.events = append(a.events, event)
+	return nil
+}
+
+func (a *recordingAudit) Events() []capability.AuditEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]capability.AuditEvent(nil), a.events...)
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -190,7 +215,8 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("first migration result = %+v, want version %d from 0 with %d applied", res, capability.SchemaVersion, len(migs))
 	}
 	clock := newTestClock(testBaseTime)
-	store, err := capability.Open(ctx, db.dsn, capability.WithClock(clock.Now))
+	audit := &recordingAudit{}
+	store, err := capability.Open(ctx, db.dsn, capability.WithClock(clock.Now), capability.WithAuditSink(audit))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -199,7 +225,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("new migrator: %v", err)
 	}
-	return &testEnv{testDatabase: db, t: t, clock: clock, store: store, migrator: migrator}
+	return &testEnv{testDatabase: db, t: t, clock: clock, store: store, migrator: migrator, audit: audit}
 }
 
 func (e *testEnv) ctx() context.Context { return context.Background() }

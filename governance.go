@@ -21,6 +21,9 @@ import (
 // (server_id, version, tool_name) or (capability_type, capability_id, version),
 // returns ErrConflict with zero new rows.
 func (s *Store) RegisterRelease(ctx context.Context, actor TrustedActor, cmd RegisterReleaseCommand) (Release, error) {
+	if cmd.Manifest.CapabilityType == CapabilityTypeSkill {
+		return s.registerSkillRelease(ctx, actor, cmd)
+	}
 	roles, err := validateActor(actor, RoleRegistrar)
 	if err != nil {
 		return Release{}, err
@@ -133,6 +136,11 @@ func checkReleaseCollisions(ctx context.Context, tx pgx.Tx, actor TrustedActor, 
 // appends so that review_seq order equals commit-success order. The latest
 // review_seq is the effective review regardless of reviewed_at.
 func (s *Store) RecordReview(ctx context.Context, actor TrustedActor, cmd RecordReviewCommand) (ReviewRecord, error) {
+	if _, found, err := querySkillRelease(ctx, s.pool, selectSkillReleaseByIDSQL, string(cmd.ReleaseID)); err != nil {
+		return ReviewRecord{}, err
+	} else if found {
+		return s.recordSkillReview(ctx, actor, cmd)
+	}
 	roles, err := validateActor(actor, RoleReviewer)
 	if err != nil {
 		return ReviewRecord{}, err
@@ -200,6 +208,12 @@ func (s *Store) RecordReview(ctx context.Context, actor TrustedActor, cmd Record
 // The referenced Release must exist with the exact ref digest. Replaying the
 // same GrantID with identical request fields returns the original row.
 func (s *Store) Grant(ctx context.Context, actor TrustedActor, cmd GrantCommand) (Grant, error) {
+	if _, found, err := querySkillRelease(ctx, s.pool, selectSkillReleaseByNaturalKeySQL,
+		cmd.Ref.ServerID, cmd.Ref.Version, cmd.Ref.ToolName); err != nil {
+		return Grant{}, err
+	} else if found {
+		return s.grantSkill(ctx, actor, cmd)
+	}
 	roles, err := validateActor(actor, RoleGrantor)
 	if err != nil {
 		return Grant{}, err
@@ -268,6 +282,11 @@ func (s *Store) Grant(ctx context.Context, actor TrustedActor, cmd GrantCommand)
 // for an already revoked Release is *AlreadyRevokedError carrying the existing
 // revocation ID and appends nothing.
 func (s *Store) RevokeRelease(ctx context.Context, actor TrustedActor, cmd RevokeReleaseCommand) (Revocation, error) {
+	if _, found, err := querySkillRelease(ctx, s.pool, selectSkillReleaseByIDSQL, string(cmd.ReleaseID)); err != nil {
+		return Revocation{}, err
+	} else if found {
+		return s.revokeSkillRelease(ctx, actor, cmd)
+	}
 	roles, err := validateActor(actor, RoleRevoker)
 	if err != nil {
 		return Revocation{}, err
@@ -285,6 +304,11 @@ func (s *Store) RevokeRelease(ctx context.Context, actor TrustedActor, cmd Revok
 // idempotency and already-revoked rules are identical to RevokeRelease, with
 // grant as the target kind.
 func (s *Store) RevokeGrant(ctx context.Context, actor TrustedActor, cmd RevokeGrantCommand) (Revocation, error) {
+	if _, found, err := querySkillGrant(ctx, s.pool, cmd.GrantID); err != nil {
+		return Revocation{}, err
+	} else if found {
+		return s.revokeSkillGrant(ctx, actor, cmd)
+	}
 	roles, err := validateActor(actor, RoleRevoker)
 	if err != nil {
 		return Revocation{}, err

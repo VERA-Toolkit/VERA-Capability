@@ -32,6 +32,12 @@ var (
 	ErrSelfReview = errors.New("capability: reviewer must differ from release registrant")
 	// ErrSelfGrant marks a grant whose grantor is also its beneficiary.
 	ErrSelfGrant = errors.New("capability: grantor cannot be the grant beneficiary")
+	// ErrIndependentApprovalRequired marks a skill grant attempted before an
+	// independent approved review exists (or after the effective review expired).
+	ErrIndependentApprovalRequired = errors.New("capability: independent approved review is required for a skill grant")
+	// ErrGrantorNotIndependent marks a skill grant whose grantor is also the
+	// release registrant or the approving reviewer.
+	ErrGrantorNotIndependent = errors.New("capability: skill grantor must differ from the registrant and approving reviewer")
 	// ErrReleaseNotFound marks a command that references an unknown release.
 	ErrReleaseNotFound = errors.New("capability: release not found")
 	// ErrGrantNotFound marks a revocation command that references an unknown grant.
@@ -50,6 +56,13 @@ var (
 	// ErrSchemaVersionMismatch marks a schema whose ledger version is not the
 	// version this binary expects.
 	ErrSchemaVersionMismatch = errors.New("capability: schema version mismatch")
+	// ErrAuditSinkRequired marks a skill governance write attempted without a
+	// configured durable audit sink. No fact is written.
+	ErrAuditSinkRequired = errors.New("capability: skill governance requires a durable audit sink")
+	// ErrAuditDeliveryPending marks a skill governance command whose fact and
+	// durable audit intent committed but whose immediate delivery failed. The
+	// idempotent FlushSkillAudit call delivers the pending intent later.
+	ErrAuditDeliveryPending = errors.New("capability: skill audit delivery pending")
 )
 
 // AlreadyRevokedError reports that a target already has a revocation row. It

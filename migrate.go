@@ -19,7 +19,7 @@ import (
 // SchemaVersion is the capability schema migration version this binary
 // expects in capability.schema_migrations. It is versioned independently of
 // agent.schema_migrations.
-const SchemaVersion int64 = 2
+const SchemaVersion int64 = 3
 
 const migrationLockNamespace = "vera-capability/schema-migrations"
 
@@ -301,15 +301,20 @@ func (m *Migrator) GrantAppRole(ctx context.Context, appRole string) error {
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		if err := precheckAppRole(ctx, tx, appRole); err != nil {
+		tables, err := existingAppRoleFactTables(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := precheckAppRole(ctx, tx, appRole, tables); err != nil {
 			return err
 		}
 		role := pgx.Identifier{appRole}.Sanitize()
+		facts := strings.Join(tables, ", ")
 		statements := []string{
 			`REVOKE ALL PRIVILEGES ON SCHEMA capability FROM ` + role,
 			`GRANT USAGE ON SCHEMA capability TO ` + role,
-			`REVOKE ALL PRIVILEGES ON TABLE ` + appRoleFacts + ` FROM ` + role,
-			`GRANT SELECT, INSERT ON TABLE ` + appRoleFacts + ` TO ` + role,
+			`REVOKE ALL PRIVILEGES ON TABLE ` + facts + ` FROM ` + role,
+			`GRANT SELECT, INSERT ON TABLE ` + facts + ` TO ` + role,
 			`REVOKE ALL PRIVILEGES ON TABLE capability.schema_migrations FROM ` + role,
 			`GRANT SELECT ON TABLE capability.schema_migrations TO ` + role,
 		}
@@ -318,14 +323,43 @@ func (m *Migrator) GrantAppRole(ctx context.Context, appRole string) error {
 				return fmt.Errorf("capability: provision app role %q: %w", appRole, err)
 			}
 		}
-		if err := checkNoWiderPrivileges(ctx, tx, appRole); err != nil {
+		if err := checkNoWiderPrivileges(ctx, tx, appRole, tables); err != nil {
 			return err
 		}
-		return verifyAppRoleEffective(ctx, tx, appRole)
+		return verifyAppRoleEffective(ctx, tx, appRole, tables)
 	})
 }
 
-const appRoleFacts = "capability.releases, capability.reviews, capability.grants, capability.revocations"
+var appRoleFactTableOrder = []string{
+	"capability.releases", "capability.reviews", "capability.grants", "capability.revocations",
+	"capability.skill_releases", "capability.skill_reviews", "capability.skill_grants",
+	"capability.skill_revocations", "capability.skill_audit_outbox", "capability.skill_audit_delivered",
+}
+
+// existingAppRoleFactTables returns the capability fact tables that exist in
+// the current schema version, in fixed order. A v2 schema after a rollback has
+// only the four tool tables; v3 also has the additive skill/outbox tables.
+func existingAppRoleFactTables(ctx context.Context, tx pgx.Tx) ([]string, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT x FROM unnest($1::text[]) WITH ORDINALITY AS u(x, n)
+		  WHERE to_regclass(x) IS NOT NULL ORDER BY n`, appRoleFactTableOrder)
+	if err != nil {
+		return nil, fmt.Errorf("capability: inspect capability relations: %w", err)
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tables, nil
+}
 
 // appRoleSequencePrivilegesSQL lists every sequence privilege (USAGE, SELECT,
 // UPDATE) held by the target role or any role in its transitive membership
@@ -371,15 +405,9 @@ SELECT seq.relname || ':' || p.priv
  WHERE seq.relkind = 'S' AND p.held
  ORDER BY 1`
 
-// appRoleWiderPrivilegesSQL returns every privilege beyond the app-role
-// contract held by the target role or any role in its transitive membership
-// closure (roles it is a member of, directly or indirectly). Membership
-// options (INHERIT/SET) are deliberately ignored: any closure role with wider
-// privileges is treated as a potential escalation path and rejected. The
-// has_* functions include ownership, PUBLIC grants, superuser/BYPASSRLS and
-// the role's own memberships, and has_any_column_privilege also covers
-// column-level grants.
-const appRoleWiderPrivilegesSQL = `
+// appRoleSchemaWiderSQL returns wider schema privileges held by the target
+// role or any role in its transitive membership closure.
+const appRoleSchemaWiderSQL = `
 WITH RECURSIVE closure(roleid) AS (
     SELECT oid FROM pg_roles WHERE rolname = $1
     UNION
@@ -387,89 +415,68 @@ WITH RECURSIVE closure(roleid) AS (
       FROM pg_auth_members m
       JOIN closure c ON m.member = c.roleid
 )
-SELECT r.rolname || ':' || p.priv
+SELECT r.rolname || ':schema CREATE'
+  FROM closure c
+  JOIN pg_roles r ON r.oid = c.roleid
+ WHERE has_schema_privilege(r.oid, 'capability', 'CREATE')
+ ORDER BY 1`
+
+// appRoleTableWiderSQL returns wider privileges beyond the SELECT/INSERT
+// app-role contract on one relation, held by the target role or any closure
+// role. $3 forbids INSERT too (used for the read-only schema_migrations
+// ledger).
+const appRoleTableWiderSQL = `
+WITH RECURSIVE closure(roleid) AS (
+    SELECT oid FROM pg_roles WHERE rolname = $1
+    UNION
+    SELECT m.roleid
+      FROM pg_auth_members m
+      JOIN closure c ON m.member = c.roleid
+)
+SELECT r.rolname || ':' || $2 || ':' || p.priv
   FROM closure c
   JOIN pg_roles r ON r.oid = c.roleid
   CROSS JOIN LATERAL (
       VALUES
-        ('schema CREATE', has_schema_privilege(r.oid, 'capability', 'CREATE')),
-        ('releases UPDATE', has_any_column_privilege(r.oid, 'capability.releases', 'UPDATE')),
-        ('releases DELETE', has_table_privilege(r.oid, 'capability.releases', 'DELETE')),
-        ('releases TRUNCATE', has_table_privilege(r.oid, 'capability.releases', 'TRUNCATE')),
-        ('releases REFERENCES', has_any_column_privilege(r.oid, 'capability.releases', 'REFERENCES')),
-        ('releases TRIGGER', has_table_privilege(r.oid, 'capability.releases', 'TRIGGER')),
-        ('reviews UPDATE', has_any_column_privilege(r.oid, 'capability.reviews', 'UPDATE')),
-        ('reviews DELETE', has_table_privilege(r.oid, 'capability.reviews', 'DELETE')),
-        ('reviews TRUNCATE', has_table_privilege(r.oid, 'capability.reviews', 'TRUNCATE')),
-        ('reviews REFERENCES', has_any_column_privilege(r.oid, 'capability.reviews', 'REFERENCES')),
-        ('reviews TRIGGER', has_table_privilege(r.oid, 'capability.reviews', 'TRIGGER')),
-        ('grants UPDATE', has_any_column_privilege(r.oid, 'capability.grants', 'UPDATE')),
-        ('grants DELETE', has_table_privilege(r.oid, 'capability.grants', 'DELETE')),
-        ('grants TRUNCATE', has_table_privilege(r.oid, 'capability.grants', 'TRUNCATE')),
-        ('grants REFERENCES', has_any_column_privilege(r.oid, 'capability.grants', 'REFERENCES')),
-        ('grants TRIGGER', has_table_privilege(r.oid, 'capability.grants', 'TRIGGER')),
-        ('revocations UPDATE', has_any_column_privilege(r.oid, 'capability.revocations', 'UPDATE')),
-        ('revocations DELETE', has_table_privilege(r.oid, 'capability.revocations', 'DELETE')),
-        ('revocations TRUNCATE', has_table_privilege(r.oid, 'capability.revocations', 'TRUNCATE')),
-        ('revocations REFERENCES', has_any_column_privilege(r.oid, 'capability.revocations', 'REFERENCES')),
-        ('revocations TRIGGER', has_table_privilege(r.oid, 'capability.revocations', 'TRIGGER')),
-        ('schema_migrations INSERT', has_any_column_privilege(r.oid, 'capability.schema_migrations', 'INSERT')),
-        ('schema_migrations UPDATE', has_any_column_privilege(r.oid, 'capability.schema_migrations', 'UPDATE')),
-        ('schema_migrations DELETE', has_table_privilege(r.oid, 'capability.schema_migrations', 'DELETE')),
-        ('schema_migrations TRUNCATE', has_table_privilege(r.oid, 'capability.schema_migrations', 'TRUNCATE')),
-        ('schema_migrations REFERENCES', has_any_column_privilege(r.oid, 'capability.schema_migrations', 'REFERENCES')),
-        ('schema_migrations TRIGGER', has_table_privilege(r.oid, 'capability.schema_migrations', 'TRIGGER'))
+        ('UPDATE', has_any_column_privilege(r.oid, $2, 'UPDATE')),
+        ('DELETE', has_table_privilege(r.oid, $2, 'DELETE')),
+        ('TRUNCATE', has_table_privilege(r.oid, $2, 'TRUNCATE')),
+        ('REFERENCES', has_any_column_privilege(r.oid, $2, 'REFERENCES')),
+        ('TRIGGER', has_table_privilege(r.oid, $2, 'TRIGGER')),
+        ('INSERT', $3::bool AND has_any_column_privilege(r.oid, $2, 'INSERT'))
   ) AS p(priv, held)
  WHERE p.held
  ORDER BY 1`
 
-// appRoleEffectiveSQL is the exact post-provisioning effective-privilege
-// contract for the target role itself (including PUBLIC and inherited grants).
-const appRoleEffectiveSQL = `
+// appRoleSchemaEffectiveSQL is the post-apply schema privilege probe.
+const appRoleSchemaEffectiveSQL = `
 WITH probes(priv, want, held) AS (
     SELECT 'schema USAGE', true, has_schema_privilege($1, 'capability', 'USAGE')
     UNION ALL SELECT 'schema CREATE', false, has_schema_privilege($1, 'capability', 'CREATE')
-    UNION ALL SELECT 'releases SELECT', true, has_table_privilege($1, 'capability.releases', 'SELECT')
-    UNION ALL SELECT 'releases INSERT', true, has_table_privilege($1, 'capability.releases', 'INSERT')
-    UNION ALL SELECT 'releases UPDATE', false, has_any_column_privilege($1, 'capability.releases', 'UPDATE')
-    UNION ALL SELECT 'releases DELETE', false, has_table_privilege($1, 'capability.releases', 'DELETE')
-    UNION ALL SELECT 'releases TRUNCATE', false, has_table_privilege($1, 'capability.releases', 'TRUNCATE')
-    UNION ALL SELECT 'releases REFERENCES', false, has_any_column_privilege($1, 'capability.releases', 'REFERENCES')
-    UNION ALL SELECT 'releases TRIGGER', false, has_table_privilege($1, 'capability.releases', 'TRIGGER')
-    UNION ALL SELECT 'reviews SELECT', true, has_table_privilege($1, 'capability.reviews', 'SELECT')
-    UNION ALL SELECT 'reviews INSERT', true, has_table_privilege($1, 'capability.reviews', 'INSERT')
-    UNION ALL SELECT 'reviews UPDATE', false, has_any_column_privilege($1, 'capability.reviews', 'UPDATE')
-    UNION ALL SELECT 'reviews DELETE', false, has_table_privilege($1, 'capability.reviews', 'DELETE')
-    UNION ALL SELECT 'reviews TRUNCATE', false, has_table_privilege($1, 'capability.reviews', 'TRUNCATE')
-    UNION ALL SELECT 'reviews REFERENCES', false, has_any_column_privilege($1, 'capability.reviews', 'REFERENCES')
-    UNION ALL SELECT 'reviews TRIGGER', false, has_table_privilege($1, 'capability.reviews', 'TRIGGER')
-    UNION ALL SELECT 'grants SELECT', true, has_table_privilege($1, 'capability.grants', 'SELECT')
-    UNION ALL SELECT 'grants INSERT', true, has_table_privilege($1, 'capability.grants', 'INSERT')
-    UNION ALL SELECT 'grants UPDATE', false, has_any_column_privilege($1, 'capability.grants', 'UPDATE')
-    UNION ALL SELECT 'grants DELETE', false, has_table_privilege($1, 'capability.grants', 'DELETE')
-    UNION ALL SELECT 'grants TRUNCATE', false, has_table_privilege($1, 'capability.grants', 'TRUNCATE')
-    UNION ALL SELECT 'grants REFERENCES', false, has_any_column_privilege($1, 'capability.grants', 'REFERENCES')
-    UNION ALL SELECT 'grants TRIGGER', false, has_table_privilege($1, 'capability.grants', 'TRIGGER')
-    UNION ALL SELECT 'revocations SELECT', true, has_table_privilege($1, 'capability.revocations', 'SELECT')
-    UNION ALL SELECT 'revocations INSERT', true, has_table_privilege($1, 'capability.revocations', 'INSERT')
-    UNION ALL SELECT 'revocations UPDATE', false, has_any_column_privilege($1, 'capability.revocations', 'UPDATE')
-    UNION ALL SELECT 'revocations DELETE', false, has_table_privilege($1, 'capability.revocations', 'DELETE')
-    UNION ALL SELECT 'revocations TRUNCATE', false, has_table_privilege($1, 'capability.revocations', 'TRUNCATE')
-    UNION ALL SELECT 'revocations REFERENCES', false, has_any_column_privilege($1, 'capability.revocations', 'REFERENCES')
-    UNION ALL SELECT 'revocations TRIGGER', false, has_table_privilege($1, 'capability.revocations', 'TRIGGER')
-    UNION ALL SELECT 'schema_migrations SELECT', true, has_table_privilege($1, 'capability.schema_migrations', 'SELECT')
-    UNION ALL SELECT 'schema_migrations INSERT', false, has_any_column_privilege($1, 'capability.schema_migrations', 'INSERT')
-    UNION ALL SELECT 'schema_migrations UPDATE', false, has_any_column_privilege($1, 'capability.schema_migrations', 'UPDATE')
-    UNION ALL SELECT 'schema_migrations DELETE', false, has_table_privilege($1, 'capability.schema_migrations', 'DELETE')
-    UNION ALL SELECT 'schema_migrations TRUNCATE', false, has_table_privilege($1, 'capability.schema_migrations', 'TRUNCATE')
-    UNION ALL SELECT 'schema_migrations REFERENCES', false, has_any_column_privilege($1, 'capability.schema_migrations', 'REFERENCES')
-    UNION ALL SELECT 'schema_migrations TRIGGER', false, has_table_privilege($1, 'capability.schema_migrations', 'TRIGGER')
 )
 SELECT priv FROM probes WHERE want <> held ORDER BY priv`
 
+// appRoleTableEffectiveSQL verifies that the target role holds exactly SELECT
+// and INSERT on one fact table.
+const appRoleTableEffectiveSQL = `
+SELECT $2 || ': missing ' || p.priv
+  FROM (
+      VALUES
+        ('SELECT', has_table_privilege($1, $2, 'SELECT')),
+        ('INSERT', has_table_privilege($1, $2, 'INSERT'))
+  ) AS p(priv, held)
+ WHERE NOT held
+ ORDER BY 1`
+
+// appRoleSchemaMigrationsEffectiveSQL verifies the target role has SELECT on
+// the migration ledger.
+const appRoleSchemaMigrationsEffectiveSQL = `
+SELECT 'schema_migrations: missing SELECT'
+ WHERE NOT has_table_privilege($1, 'capability.schema_migrations', 'SELECT')`
+
 // precheckAppRole validates everything that could make the SELECT/INSERT-only
 // app-role model meaningless before any privilege is changed.
-func precheckAppRole(ctx context.Context, tx pgx.Tx, appRole string) error {
+func precheckAppRole(ctx context.Context, tx pgx.Tx, appRole string, tables []string) error {
 	var superuser, bypassRLS, createDB, createRole, replication bool
 	err := tx.QueryRow(ctx, `SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolreplication
 		FROM pg_roles WHERE rolname = $1`, appRole).Scan(
@@ -487,7 +494,7 @@ func precheckAppRole(ctx context.Context, tx pgx.Tx, appRole string) error {
 	if err := checkAppRoleNotOwner(ctx, tx, appRole); err != nil {
 		return err
 	}
-	return checkNoWiderPrivileges(ctx, tx, appRole)
+	return checkNoWiderPrivileges(ctx, tx, appRole, tables)
 }
 
 // checkAppRoleNotOwner rejects a runtime role that owns the capability schema,
@@ -530,11 +537,23 @@ func checkAppRoleNotOwner(ctx context.Context, q rowQuerier, appRole string) err
 
 // checkNoWiderPrivileges rejects any wider privilege held by the target role
 // or any role in its transitive membership closure.
-func checkNoWiderPrivileges(ctx context.Context, tx pgx.Tx, appRole string) error {
-	found, err := queryStringList(ctx, tx, appRoleWiderPrivilegesSQL, appRole)
+func checkNoWiderPrivileges(ctx context.Context, tx pgx.Tx, appRole string, tables []string) error {
+	found, err := queryStringList(ctx, tx, appRoleSchemaWiderSQL, appRole)
 	if err != nil {
 		return fmt.Errorf("capability: check effective privileges for role %q: %w", appRole, err)
 	}
+	for _, table := range tables {
+		rows, err := queryStringList(ctx, tx, appRoleTableWiderSQL, appRole, table, table == "capability.schema_migrations")
+		if err != nil {
+			return fmt.Errorf("capability: check effective privileges for role %q on %s: %w", appRole, table, err)
+		}
+		found = append(found, rows...)
+	}
+	ledgerRows, err := queryStringList(ctx, tx, appRoleTableWiderSQL, appRole, "capability.schema_migrations", true)
+	if err != nil {
+		return fmt.Errorf("capability: check effective privileges for role %q on schema_migrations: %w", appRole, err)
+	}
+	found = append(found, ledgerRows...)
 	sequenceFound, err := queryStringList(ctx, tx, appRoleSequencePrivilegesSQL, appRole)
 	if err != nil {
 		return fmt.Errorf("capability: check sequence privileges for role %q: %w", appRole, err)
@@ -550,11 +569,23 @@ func checkNoWiderPrivileges(ctx context.Context, tx pgx.Tx, appRole string) erro
 // verifyAppRoleEffective re-checks the exact effective-privilege contract
 // after REVOKE/GRANT, inside the same transaction. Any mismatch is returned as
 // an error so that pgx.BeginFunc rolls every privilege change back.
-func verifyAppRoleEffective(ctx context.Context, tx pgx.Tx, appRole string) error {
-	mismatches, err := queryStringList(ctx, tx, appRoleEffectiveSQL, appRole)
+func verifyAppRoleEffective(ctx context.Context, tx pgx.Tx, appRole string, tables []string) error {
+	mismatches, err := queryStringList(ctx, tx, appRoleSchemaEffectiveSQL, appRole)
 	if err != nil {
 		return fmt.Errorf("capability: verify effective privileges for role %q: %w", appRole, err)
 	}
+	for _, table := range tables {
+		rows, err := queryStringList(ctx, tx, appRoleTableEffectiveSQL, appRole, table)
+		if err != nil {
+			return fmt.Errorf("capability: verify effective privileges for role %q on %s: %w", appRole, table, err)
+		}
+		mismatches = append(mismatches, rows...)
+	}
+	ledgerMismatches, err := queryStringList(ctx, tx, appRoleSchemaMigrationsEffectiveSQL, appRole)
+	if err != nil {
+		return fmt.Errorf("capability: verify effective privileges for role %q on schema_migrations: %w", appRole, err)
+	}
+	mismatches = append(mismatches, ledgerMismatches...)
 	sequenceMismatches, err := queryStringList(ctx, tx, appRoleEffectiveSequenceSQL, appRole)
 	if err != nil {
 		return fmt.Errorf("capability: verify sequence privileges for role %q: %w", appRole, err)

@@ -90,6 +90,40 @@ LEFT JOIN latest_review lr ON true`
 // ObservedAt. Allow binds the matched GrantID, ReleaseID and ReviewID. A deny
 // binds only objects determined up to its failing step (see README table).
 func (s *Store) Authorize(ctx context.Context, caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (contracts.AuthorizationDecision, error) {
+	if subKey == SkillSubKey() {
+		if err := validateCapabilityRef(ref); err == nil {
+			exists, err := s.skillReleaseExists(ctx, ref)
+			if err != nil {
+				return contracts.AuthorizationDecision{}, fmt.Errorf("capability: resolve skill identity: %w", err)
+			}
+			if exists {
+				return s.authorizeSkill(ctx, caller, ref, subKey)
+			}
+		}
+	}
+	return s.authorizeTool(ctx, caller, ref, subKey)
+}
+
+// skillReleaseExists reports whether any skill release owns the natural key
+// (server_id, version, skill_id). The empty sub_key selects the skill decision
+// only for a skill-owned identity; an unknown/tool identity keeps the legacy
+// tool validation (which deterministically refuses an empty sub_key).
+func (s *Store) skillReleaseExists(ctx context.Context, ref contracts.CapabilityToolRef) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM capability.skill_releases
+		 WHERE server_id = $1 AND version = $2 AND skill_id = $3)`,
+		ref.ServerID, ref.Version, ref.ToolName).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// authorizeTool is the unchanged v2 tool-only decision. Store.Authorize routes
+// here for every non-empty sub_key and to authorizeSkill for the empty
+// version-level skill sub_key.
+func (s *Store) authorizeTool(ctx context.Context, caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (contracts.AuthorizationDecision, error) {
 	now := s.now()
 	if err := validateAuthorizeInput(caller, ref, subKey); err != nil {
 		return denyDecision(now, ref, subKey, contracts.AuthorizationReasonInputInvalid), nil

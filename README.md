@@ -29,18 +29,13 @@ or maintenance entry point, never to runtime/model callers.
 
 - Module: `github.com/VERA-Toolkit/VERA-Capability` (Go 1.27.4).
 - Contracts dependency: `github.com/VERA-Toolkit/VERA-Core
-  v0.0.0-20261216071849-6a0e52c57f11` — commit
-  `6a0e52c57f1164afa5e7e9243a3d4e2be030a018` on `VERA-Core` `origin/develop`
-  (PR #5), which contains CA-1 plus the lead-frozen errata
+  v0.0.0-20261220042833-654d516401db` — commit
+  `654d516401dbd1615cdd6372f1f99a976686021f` on `VERA-Core` `develop`
+  (PR #6), which contains CA-1, the errata
   `AuthorizationReasonInputInvalid = "capability_input_invalid"` (nine-value
-  closed authorization reason vocabulary). The initial task pin
-  (`v0.0.0-20261216020036-104c61269ea0`) predated CA-1 and lacked
-  `TrustedCaller` / `TrustedActor` / `AuthorizationDecision` /
-  `CapabilityAuthorizer`; the lead first approved the CA-1 pin
-  (`v0.0.0-20261216054047-283567fa3ac2`) and then directed this module to the
-  contracts errata commit above. The main design document's errata is being
-  supplemented by the lead; the main repository's own pins are not changed by
-  this task.
+  closed authorization reason vocabulary) and the SL2-b skill manifest / audit
+  sink contracts. The main repository's own dependency pins are not changed by
+  this module.
 - `TrustedActor` is a Go type alias of `contracts.TrustedActor`. This module
   defines no second copy of `TrustedActor`, `TrustedCaller`,
   `CapabilityToolRef`, `AuthorizationDecision`, the authorization reason
@@ -63,6 +58,12 @@ or maintenance entry point, never to runtime/model callers.
 | `migrate.go` | Embedded migration list, `Migrator.Up`, `Migrate`, `GrantAppRole` |
 | `migrations/0001_capability_schema.sql` | First-slice `capability` schema, constraints and triggers |
 | `migrations/0002_builtin_review_f4_null.sql` | DB CHECK: F4-only metadata columns are NULL for builtin reviews |
+| `migrations/0003_skill_support.sql` | Additive SL2-b skill tables (`skill_releases`, `skill_reviews`, `skill_grants`, `skill_revocations`) and their independent guards; adds four cross-table conflict triggers/functions on the existing v2 release/review/grant/revocation tables (existing v2 rows and objects unchanged) |
+| `skill_authorize.go` | Unified `Authorize` empty-`sub_key` skill branch, compatibility `AuthorizeSkill`, filtered visible skill catalog (`ListVisibleSkills`, `GetVisibleSkill`) |
+| `skill_governance.go` | Additive skill release/review/grant/revocation commands with same-transaction audit intents, independent-approval rules and denial audits |
+| `skill_audit.go` | `contracts.AuditSink` injection, deterministic outbox event ids, `FlushSkillAudit` idempotent delivery |
+| `skill_rows.go`, `skill_validate.go` | Exact-digest `GetSkillRelease`, natural-key/full-catalog reads, skill command/validation and subject/scope bounds |
+| `rollback/0003_skill_support_rollback.sql` | Non-destructive candidate rollback: refuses when any skill fact/audit intent exists; drops additive objects only when empty |
 | `*_test.go` | Database-free checks and real-PostgreSQL tests (per-test temporary databases) |
 
 ## Quick start
@@ -79,7 +80,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-19). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+49). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -89,7 +90,8 @@ status and decision behavior are accepted only from a real PostgreSQL run with
 `VERA_TEST_PG_DSN` set (see Testing).
 
 ```go
-store, err := capability.Open(ctx, appDSN, capability.WithClock(clock.Now))
+store, err := capability.Open(ctx, appDSN, capability.WithClock(clock.Now),
+    capability.WithAuditSink(auditSink)) // required for skill governance writes
 if err != nil {
     return err // includes ErrSchemaMissing / ErrSchemaVersionMismatch: fail startup closed
 }
@@ -98,6 +100,14 @@ defer store.Close()
 // Runtime callers receive only contracts.CapabilityAuthorizer:
 decision, err := store.Authorize(ctx, caller, ref, capability.ToolSubKey(ref.ToolName))
 ```
+
+`Store.Authorize` is the single read-side entry (SL2-b S3): a non-empty
+`sub_key` keeps the v2 tool contract unchanged; the empty version-level skill
+`sub_key` resolves the skill decision for a skill-owned exact identity
+(`server_id`, `version`, `skill_id`, `digest`) and re-reads current committed
+release/review/grant/revocation facts on every call. Discovery and enabling use
+the same current-authority check and the host-filtered visible summary catalog
+(`ListVisibleSkills`/`GetVisibleSkill`), never the full maintenance catalog.
 
 ## Authority API
 
@@ -234,6 +244,52 @@ influence.
   has the same self-grant and `sub_key` CHECKs, and migration 0002's
   `reviews_builtin_f4_null` CHECK keeps F4 metadata NULL for builtin reviews.
 
+### Skill support (SL2-b candidate)
+
+- **Collision-free tool/skill identities.** Skill facts live in additive
+  `skill_*` tables. Cross-table `release_id`, release natural key, `review_id`,
+  `grant_id` and `revocation_id` collisions are rejected by BEFORE INSERT
+  guards on both sides with shared transaction-scoped advisory locks, including
+  concurrent tool/skill registration; old tool facts, constraints, functions
+  and normal replay/conflict behavior are unchanged. The additive guards on the
+  v2 tables are dropped by rollback.
+- **Independent approval and grant.** A skill grant requires an effective
+  approved review from a reviewer different from the registrant, and the
+  grantor must differ from both the registrant and the approving reviewer;
+  command validation and DB triggers enforce the same rules. Subject and scope
+  are bounded (255/1024 bytes) in both command validation and DB constraints.
+- **Same-transaction audit intent.** Skill governance writes require a
+  `contracts.AuditSink` (missing sink returns `ErrAuditSinkRequired` before any
+  write). Each successful fact insert also appends a metadata-only
+  `skill_audit_outbox` row in the same transaction; `FlushSkillAudit` delivers
+  pending intents with a fixed `event_id`/`created_at` and records an
+  append-only `skill_audit_delivered` receipt. Delivery is idempotent across
+  failures/restarts; a failed immediate delivery returns
+  `ErrAuditDeliveryPending` while fact+intent stay durable. Denied governance
+  attempts emit metadata-only denial events.
+- **Exact lookup and visible catalog.** `GetSkillRelease` requires the exact
+  four-field identity including digest; `ListSkillReleases` remains the full
+  maintenance catalog. `ListVisibleSkills`/`GetVisibleSkill` return only
+  approved, unexpired, unrevoked releases with a current active grant for the
+  caller's exact subject/roles and scope.
+- **Safe rollback.** The rollback script raises SQLSTATE `2BP01` when any skill
+  fact/outbox row exists and deletes nothing; an empty skill schema rolls back
+  to the v2 structure. `GrantAppRole` inspects the tables present in the
+  current schema, so it provisions/verifies both the rolled-back v2 schema and
+  the re-upgraded v3 schema.
+- **Rollback and concurrency hardening.** The rollback script runs in one explicit transaction,
+  takes `ACCESS EXCLUSIVE` locks on the six additive tables before checking
+  non-emptiness, and holds them through the drops/ledger delete so a
+  concurrent writer cannot commit a lost fact; tests cover both writer-first
+  and rollback-first orderings and real app-role permissions across rollback
+  and re-upgrade. Concurrent review/grant/revocation tool↔skill races return
+  a specific `ErrConflict`/`AlreadyRevoked` error; governance early/role
+  denials emit audited denials and propagate audit errors.
+- **Remaining candidate status.** Independent review and owner approval are
+  still required for the unified entry, new tables/outbox, collision guards and
+  audit contract; the maintenance CLI has no trusted operator identity provider
+  and therefore refuses skill governance writes by default.
+
 ### Typed errors
 
 All sentinel errors live in `errors.go` and are matched with `errors.Is`;
@@ -347,9 +403,18 @@ agent/exec/signal tables and never shares `agent.schema_migrations`.
 | `capability.reviews` | `review_seq` identity PK; `review_id` UNIQUE; FK `release_id`; self-FK `supersedes_review_id`; both digests; all F4 nullable columns present (NULL for builtin, enforced by migration 0002 CHECK `reviews_builtin_f4_null`); reviewer role recorded; verdict CHECK; non-blank rule/evidence; `supersedes <> review_id`; index `(release_id, review_seq DESC)` |
 | `capability.grants` | `grant_id` PK; subject kind CHECK; exact non-wildcard subject/scope; `sub_key = 'tool:' || tool_name`; FK `(server_id, version, tool_name)` → releases; grantor/roles recorded; self-grant CHECKs; lookup indexes |
 | `capability.revocations` | `revocation_id` PK; target kind `release`/`grant`; non-blank target; revoker role recorded; reason non-blank and ≤ 1024 bytes; `UNIQUE (target_kind, target_id)` |
+| `capability.skill_*` | Additive skill facts (`skill_releases`, `skill_reviews`, `skill_grants` with empty sub_key and 255/1024-byte subject/scope bounds, `skill_revocations`) with independent guards; migration 0003 also adds cross-table identity collision guards on the v2 tool tables and `skill_audit_outbox`/`skill_audit_delivered` append-only audit intent/receipt tables |
 
 Migrations are embedded (`migrations/*.sql`), versioned independently as
-`SchemaVersion = 2` (`0001_capability_schema`, `0002_builtin_review_f4_null`).
+`SchemaVersion = 3` (`0001_capability_schema`, `0002_builtin_review_f4_null`, `0003_skill_support`).
+Migration 0003 is additive: original v2 tool facts, constraints, functions and
+normal behavior stay unchanged; skill facts live in separate tables, the empty
+`sub_key` branch of `Authorize` resolves skill-owned identities (non-empty
+sub_key keeps the tool decision), and cross-table identity collision guards
+are added as BEFORE INSERT triggers on both sides under advisory locks. The
+rollback script lives at `rollback/0003_skill_support_rollback.sql`: it refuses
+with SQLSTATE `2BP01` when any skill fact/outbox row exists and drops only the
+additive objects when the skill schema is empty.
 `Migrate(ctx, dsn)` / `NewMigrator(dsn).Up(ctx)`:
 
 - take a session advisory lock so concurrent migrators serialize;
@@ -361,13 +426,15 @@ Migrations are embedded (`migrations/*.sql`), versioned independently as
 - report `PreviousVersion`, final `Version` and the applied migrations.
 
 `Open(ctx, dsn, opts...)` pings, then calls `CheckSchema`, which verifies that
-`capability.schema_migrations` and all four fact tables exist and that the
+`capability.schema_migrations` and all required fact/outbox tables exist and that the
 ledger contains exactly the embedded migrations with matching versions and
 names (not merely `max(version)`): a missing schema/table/ledger →
 `ErrSchemaMissing`; a missing, extra, renamed or future ledger row, or a
 `SchemaVersion` mismatch → `ErrSchemaVersionMismatch`; unreachable database →
 error. Callers must treat any `Open` error as a startup failure.
 `WithClock(fn)` injects the authority clock; `nil` is rejected.
+`WithAuditSink(sink)` injects the single `contracts.AuditSink`; skill
+governance writes reject with `ErrAuditSinkRequired` when it is absent.
 
 ### Runtime/app role
 
@@ -375,7 +442,9 @@ The migration/owner role runs `Migrator.Up` and `Migrator.GrantAppRole(appRole)`
 `GrantAppRole` is one fail-closed transaction and grants exactly:
 
 - `USAGE` on schema `capability` (no `CREATE`);
-- `SELECT, INSERT` on `releases`, `reviews`, `grants`, `revocations`;
+- `SELECT, INSERT` on every fact table present in the current schema
+  (`releases`, `reviews`, `grants`, `revocations`, plus the additive
+  `skill_*` and `skill_audit_*` tables when v3 is applied);
 - `SELECT` on `schema_migrations` (used by startup version verification);
 - no privilege on any sequence (`relkind='S'`) in schema `capability`:
   `USAGE`, `SELECT` and `UPDATE` (e.g. on `reviews_review_seq_seq`, the
@@ -383,8 +452,13 @@ The migration/owner role runs `Migrator.Up` and `Migrator.GrantAppRole(appRole)`
   target or any role in its membership closure; the app role needs none
   because identity `INSERT` works without them.
 
+`GrantAppRole` discovers the tables present in the current schema with
+`to_regclass`, so it also provisions/verifies the rolled-back v2 schema and
+the re-upgraded v3 schema correctly.
+
 The sequence probe is generic over all `pg_class.relkind='S'` relations in
-schema `capability` (currently only `reviews_review_seq_seq`), so future
+schema `capability` (currently the review/identity sequences of `reviews`
+and `skill_reviews`/`skill_audit_outbox`), so future
 sequences are covered. Direct `nextval`/`setval` through the clean app role's
 own connection is denied with SQLSTATE `42501` (tested), while identity
 `INSERT` keeps working.
@@ -509,25 +583,23 @@ Tests in this repository:
 | `TestCapabilityPGRevokeArms` | grant revocation leaves other grants, release revocation blocks all/new grants, tie-break `(granted_at DESC, grant_id DESC)`, new Grant restores only when Release stays unrevoked, reopen/re-seed does not revive, duplicate revocation returns existing ID, missing targets typed errors |
 | `TestCapabilityPGFailClosed` | unknown refs/wrong digest/version/server/tool; invalid caller/ref/subKey inputs return `Allowed=false`, `Reason=capability_input_invalid`, nil error, echoed ref/subKey and ObservedAt, empty IDs; wrong scope denies; canceled context/closed store/missing table return zero decision + error; corrupt effective review facts (reviewer==registrant or digest mismatch) return error + zero decision; healthy store works afterwards |
 | `TestCapabilityPGConcurrentRevokeVisibility` | uncommitted revocation/review invisible until commit, precheck allow then revocation before admission denies next read, concurrent Authorize during release revocation sees only the old allow state or new release_revoked (never allow after revoked), no stale cache |
-| `TestCapabilityPGMigrationAndSchemaCheck` | fresh DB missing schema; both migrations applied with exact names; no agent schema; table list; ledger future/empty row, renamed ledger row and missing `grants` table all rejected by `Open` (`ErrSchemaVersionMismatch`/`ErrSchemaMissing`); second Migrate no-op |
+| `TestCapabilityPGMigrationAndSchemaCheck` | fresh DB missing schema; all three migrations (0001/0002/0003) applied with exact names; no agent schema; table list; ledger future/empty row, renamed ledger row and missing `grants` table all rejected by `Open` (`ErrSchemaVersionMismatch`/`ErrSchemaMissing`); second Migrate no-op |
 | `TestCapabilityPGMigrationSerializes` | concurrent Migrate serializes to one application of every embedded migration and one ledger row per migration; embedded migrations ordered/current |
 | `TestCapabilityPGAppRolePrivileges` | `GrantAppRole` rejects non-superuser schema owner, non-superuser table owner, a member inheriting column-level UPDATE, a direct DELETE grant, direct sequence USAGE/SELECT/UPDATE (zero partial provisioning and unchanged probe state), a member inheriting sequence USAGE, and a BYPASSRLS role; catalog privilege checks (including no sequence privileges for the clean app role); app-role Open + full lifecycle + revocation; app-role UPDATE/DELETE/TRUNCATE/DDL/ledger writes and `setval`/`nextval` rejected with 42501 and zero fact/sequence change; owner trigger rejection while triggers are enabled |
 | `TestPublicValidationWithoutDatabase` | blank DSN validation, sub_key helper and first-slice constants |
 
-Last recorded run (2026-12-16, Windows host, Go 1.27.5 toolchain for the
-`go 1.27.4` module, PostgreSQL 16.16):
+Last recorded run (2026-12-20, Go 1.27.5 toolchain for the `go 1.27.4` module,
+PostgreSQL 16.16):
 
-- `go test ./... -count=1 -v` with `VERA_TEST_PG_DSN` set:
-  `PASS`, `ok github.com/VERA-Toolkit/VERA-Capability 38.303s`, 19
-  `--- PASS` lines (17 top-level tests, 2 subtests), 0 `FAIL`, 0 `SKIP`.
-- `CGO_ENABLED=1 go test -race ./... -count=1 -v` with the same DSN: `PASS`,
-  `ok ... 32.633s`, 19 `PASS`, 0 `FAIL`, 0 `SKIP`, exit 0.
-- `gofmt -l .` empty; `go vet ./...` clean; `go build ./...` clean.
-- `bash scripts/check.sh` with `VERA_TEST_PG_DSN` set: exit 0,
-  `ACCEPTANCE PASS: exit=0 PASS=19 SKIP=0 FAIL=0` (`ok ... 16.221s`).
-  Without the DSN: exit 2, `ACCEPTANCE FAILED: VERA_TEST_PG_DSN is required`.
-  `bash scripts/check.sh --unit` (no DSN, opt-in): exit 0,
-  `UNIT MODE (not acceptance evidence): exit=0 PASS=1 FAIL=0 SKIP=16`.
+- `go test ./... -count=1 -v` with `VERA_TEST_PG_DSN` set and `GOWORK=off`
+  (pinned Core module): `PASS`, 49 `--- PASS` lines (42 top-level tests, 7
+  subtests), 0 `FAIL`, 0 `SKIP`. This includes the governance-denial
+  audit-error, concurrent review/grant/revocation conflict, rollback
+  lock-ordering, and real-app-role rollback/re-upgrade tests.
+- `gofmt -l` clean; `go vet ./...` clean; `go build ./...` clean.
+- `scripts/check.sh` default `VERA_CAPABILITY_EXPECTED_PASS` is `49` (fixed
+  integer, not dynamically self-proving); `GOWORK=off` resolves the pinned
+  Core module with no replace directive and the acceptance gate passes.
 - Mutation checks on `TestCapabilityPGReviewAppendSerialization`: with the
   `lockReviewAppend` call disabled, it fails with "RecordReview did not block
   on the per-release advisory lock" (exit 1). With the lock call moved to
@@ -547,24 +619,20 @@ skipped and only the pure validation test runs.
 None of the items below is claimed as frozen owner/ADR text.
 
 1. **Invalid `Authorize` input — resolved by contracts errata (no longer an open
-   blocker).** Lead decision 2026-12-16: `VERA-Core` commit
-   `6a0e52c57f1164afa5e7e9243a3d4e2be030a018` (PR #5) adds
+   blocker).** `VERA-Core` adds
    `AuthorizationReasonInputInvalid = "capability_input_invalid"` to the closed
-   vocabulary (nine values). This module pins that commit's pseudo-version
-   `v0.0.0-20261216071849-6a0e52c57f11`; `Authorize` returns `Allowed=false`,
+   vocabulary (nine values). This module pins Core
+   `v0.0.0-20261220042833-654d516401db`; `Authorize` returns `Allowed=false`,
    `Reason=capability_input_invalid`, `nil` error with `ObservedAt`, the
    requested `Ref`/`SubKey` echoed and all matched IDs empty for invalid
    caller/ref/subKey input (`TestCapabilityPGFailClosed`). Storage/query
-   failures remain `(zero, error)` with error precedence. The main design
-   document's errata is still being supplemented by the lead; it does not
-   change this module's behavior.
-2. **Dependency pin history.** The initial task pin
-   `v0.0.0-20261216020036-104c61269ea0` predated CA-1; the lead approved the
-   CA-1 pseudo-version `v0.0.0-20261216054047-283567fa3ac2` and then directed
-   this module to the input-invalid errata commit
-   `6a0e52c57f1164afa5e7e9243a3d4e2be030a018`
-   (`v0.0.0-20261216071849-6a0e52c57f11`). The main repository's own dependency
-   pins are not changed by this task.
+   failures remain `(zero, error)` with error precedence.
+2. **Dependency pin.** The module pins
+   `v0.0.0-20261220042833-654d516401db` (`VERA-Core` commit
+   `654d516401dbd1615cdd6372f1f99a976686021f` on `develop`), which includes
+   CA-1, the input-invalid errata and the SL2-b skill manifest / audit sink
+   contracts. The main repository's own dependency pins are not changed by
+   this module.
 3. **`SELECT ... FOR UPDATE` replaced by transaction advisory locks.** Design
    §2.2 says `RecordReview` locks the Release row with `SELECT ... FOR UPDATE`.
    PostgreSQL requires UPDATE privilege for row-locking clauses (verified for
