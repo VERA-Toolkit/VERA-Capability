@@ -91,7 +91,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-47). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+48). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -189,11 +189,15 @@ influence.
   (`ErrSupersedesInvalid`); self-supersedes is rejected. The review copies
   `source_kind` and `owner` from the Release. F4 metadata fields
   (`asset_digest`, `asset_snapshot_ref`, `supplier_ref`, `transport_kind`,
-  `credential_ref`, `conditions`) must be nil for a builtin review
-  (`ErrF4NotApplicable`) and are stored as SQL NULL; migration 0002 adds the
+  `credential_ref`, `conditions`) must be nil for every review accepted today
+  (`ErrF4NotApplicable`; the error message names the review source rather
+  than `builtin`) and are stored as SQL NULL; migration 0002 adds the
   `reviews_builtin_f4_null` DB CHECK so a direct SQL INSERT cannot populate
   them on a builtin row either. The columns remain present for future sources
-  but are not fabricated.
+  but are not fabricated. The target Release and its type flag are checked
+  before the idempotent replay lookup, so replaying a ReviewID recorded while
+  the skill flag was on is refused with `ErrInvalidInput` on a flag-off
+  binary instead of returning the stored row.
 - **Review order.** Effective review = the row with the greatest `review_seq`
   for the Release. `reviewed_at` is evidence only and may go backwards or be
   equal; it never selects the effective review. `review_seq` is
@@ -268,7 +272,7 @@ All sentinel errors live in `errors.go` and are matched with `errors.Is`;
 | `ErrGrantNotFound` | Revoked Grant does not exist |
 | `ErrDigestMismatch` | Review or Grant digests do not equal the registered Release's digests |
 | `ErrSupersedesInvalid` | `supersedes_review_id` is missing, belongs to another Release, or is self |
-| `ErrF4NotApplicable` | Non-nil F4 review metadata supplied for a builtin review |
+| `ErrF4NotApplicable` | Non-nil F4 review metadata supplied for a review source that does not carry F4 metadata |
 | `ErrSchemaMissing` | `capability` schema, migration ledger or one of the four fact tables is absent (`Open`/`CheckSchema`) |
 | `ErrSchemaVersionMismatch` | Ledger rows differ from the embedded migrations (missing, extra, renamed or future version), or `SchemaVersion` disagrees with the embedded set |
 
@@ -359,9 +363,10 @@ feature flag `WithSkillType(true)`:
 
 - **Flag off (default).** `RegisterRelease` accepts only `tool` +
   `source_kind = builtin` (legacy error message), `Grant` accepts only the
-  `tool:` sub_key, and `AuthorizeCapability` refuses skill references as
-  `capability_input_invalid` with a nil error. Existing tool governance and
-  `Authorize` behavior is unchanged.
+  `tool:` sub_key, `RecordReview` resolves the target Release and refuses a
+  skill row (including on idempotent replay), and `AuthorizeCapability`
+  refuses skill references as `capability_input_invalid` with a nil error.
+  Existing tool governance and `Authorize` behavior is unchanged.
 - **Flag on.** `RegisterRelease` accepts `capability_type = 'skill'` paired
   with `source_kind = 'department'` and rejects unknown types, missing
   versions/digests and mismatched source kinds with `ErrInvalidInput`. Skill
@@ -533,8 +538,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 47
-`--- PASS:` lines (25 top-level tests + 22 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 48
+`--- PASS:` lines (26 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
@@ -757,6 +762,17 @@ None of the items below is claimed as frozen owner/ADR text.
    - `SkillAsset.Lifecycle` is a value shape only; the stored lifecycle is
      derived from the append-only revocation facts (active until
      `RevokeRelease`), with no archive/review/expiry states.
+   - **Rollback.** Migration 0003 ships no down migration and `Open` never
+     reverses an applied migration. Rolling back the skill capability is the
+     feature flag: deploy a binary without `WithSkillType(true)` (or revert
+     the commit) and the authority returns to tool-only behavior on the same
+     additive v3 schema. Skill rows written while the flag was on stay in
+     place (append-only, never deleted) and are refused by the flag gate on
+     every governance command and authorization decision; existing tool rows
+     and constraints are unaffected. Reverting the schema itself is a manual
+     operation (drop the `grants_guard_insert` trigger and restore the
+     stricter pre-0003 CHECK constraints after removing skill rows); no
+     script for it is shipped.
 
 ## License
 

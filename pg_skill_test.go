@@ -315,3 +315,38 @@ func TestCapabilityPGSkillRejectionsAndSchemaGuards(t *testing.T) {
 	requireSQLState(t, err, "23514")
 	assertFactCounts(t, env, 1, 1, 0, 0)
 }
+
+// TestCapabilityPGSkillReviewReplayRespectsFlag proves the skill type flag is
+// checked before the idempotent replay lookup in RecordReview: a review row
+// recorded while the flag was on is refused by a flag-off store instead of
+// being returned on replay, while tool review replay works unchanged.
+func TestCapabilityPGSkillReviewReplayRespectsFlag(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+	skillStore := openSkillStore(t, env, true)
+
+	rel, err := skillStore.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireNoError(t, err, "RegisterRelease skill flag on")
+	revCmd := defaultReviewCmd("rev-skill-replay", rel)
+	if _, err := skillStore.RecordReview(ctx, reviewerActor, revCmd); err != nil {
+		t.Fatalf("RecordReview skill flag on: %v", err)
+	}
+
+	// Same request through the default (flag-off) store: refused before the
+	// replay branch could return the stored row.
+	_, err = env.store.RecordReview(ctx, reviewerActor, revCmd)
+	requireErrorIs(t, err, capability.ErrInvalidInput, "flag-off RecordReview replay on skill release")
+	assertFactCounts(t, env, 1, 1, 0, 0)
+
+	// Tool review replay is unaffected on the flag-off store.
+	toolRel := env.registerDefault()
+	toolCmd := defaultReviewCmd("rev-tool-replay", toolRel)
+	toolRev, err := env.store.RecordReview(ctx, reviewerActor, toolCmd)
+	requireNoError(t, err, "RecordReview tool")
+	replayed, err := env.store.RecordReview(ctx, reviewerActor, toolCmd)
+	requireNoError(t, err, "RecordReview tool replay")
+	if replayed.ReviewID != toolRev.ReviewID || replayed.ReviewSeq != toolRev.ReviewSeq {
+		t.Fatalf("tool replay = %+v, want %+v", replayed, toolRev)
+	}
+	assertFactCounts(t, env, 2, 2, 0, 0)
+}

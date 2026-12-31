@@ -27,6 +27,15 @@ All notable changes to `VERA-Capability` are recorded here.
   real-PostgreSQL tests (flag-off legacy behavior, flag-on lifecycle including
   revoked, rejections and raw-SQL constraint/trigger guards); acceptance
   `--- PASS:` count is now 47.
+- **Review flag gate before replay; neutral F4 message; rollback note.**
+  `RecordReview` now resolves the target Release and applies the skill-type
+  flag before the idempotent replay lookup, so a flag-off binary refuses a
+  review ID that was recorded while the flag was on (matching the
+  pre-transaction refusal of `RegisterRelease` and `Grant`) instead of
+  returning the stored row. The `ErrF4NotApplicable` message no longer says
+  `builtin` (it names the review source, which is `department` for skills).
+  README documents that migration 0003 has no down migration and that rollback
+  is the feature flag on the same additive schema.
 
 ## [Unreleased] — 2026-12-16 — CA-2 std re-review R1/R2
 

@@ -136,18 +136,42 @@ func checkReleaseCollisions(ctx context.Context, tx pgx.Tx, actor TrustedActor, 
 	return Release{}, false, nil
 }
 
+// reviewRelease resolves the target Release and applies the feature-flag gate
+// before any transaction starts, matching the pre-transaction refusal of
+// RegisterRelease and Grant. A flag-off binary therefore refuses a skill
+// review even when the same ReviewID was recorded while the flag was on.
+func (s *Store) reviewRelease(ctx context.Context, releaseID contracts.ReleaseID) (Release, error) {
+	rel, found, err := queryRelease(ctx, s.pool, selectReleaseByIDSQL, string(releaseID))
+	if err != nil {
+		return Release{}, err
+	}
+	if !found {
+		return Release{}, fmt.Errorf("%w: %q", ErrReleaseNotFound, releaseID)
+	}
+	if err := s.requireReleaseTypeEnabled(rel); err != nil {
+		return Release{}, err
+	}
+	return rel, nil
+}
+
 // RecordReview appends one ReviewRecord. It requires capability-reviewer; the
 // reviewer must differ from the Release registrant; digests must equal the
 // Release's immutable digests; supersedes_review_id must name an earlier review
 // of the same Release. A per-Release transaction advisory lock serializes
 // appends so that review_seq order equals commit-success order. The latest
-// review_seq is the effective review regardless of reviewed_at.
+// review_seq is the effective review regardless of reviewed_at. The target
+// Release and its type flag are checked before the idempotent replay lookup, so
+// a disabled skill type is refused on replay too.
 func (s *Store) RecordReview(ctx context.Context, actor TrustedActor, cmd RecordReviewCommand) (ReviewRecord, error) {
 	roles, err := validateActor(actor, RoleReviewer)
 	if err != nil {
 		return ReviewRecord{}, err
 	}
 	if err := validateReviewCommand(cmd); err != nil {
+		return ReviewRecord{}, err
+	}
+	rel, err := s.reviewRelease(ctx, cmd.ReleaseID)
+	if err != nil {
 		return ReviewRecord{}, err
 	}
 	now := s.now()
@@ -166,16 +190,6 @@ func (s *Store) RecordReview(ctx context.Context, actor TrustedActor, cmd Record
 				return nil
 			}
 			return conflict("review %q already exists with different request fields", cmd.ReviewID)
-		}
-		rel, found, err := queryRelease(ctx, tx, selectReleaseByIDSQL, string(cmd.ReleaseID))
-		if err != nil {
-			return err
-		}
-		if !found {
-			return fmt.Errorf("%w: %q", ErrReleaseNotFound, cmd.ReleaseID)
-		}
-		if err := s.requireReleaseTypeEnabled(rel); err != nil {
-			return err
 		}
 		if cmd.ReleaseDigest != rel.Manifest.ReleaseDigest || cmd.ToolDigest != rel.Manifest.Ref.Digest {
 			return fmt.Errorf("%w: review digests do not match release %q", ErrDigestMismatch, cmd.ReleaseID)
