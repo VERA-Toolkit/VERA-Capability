@@ -408,3 +408,56 @@ func TestCapabilityPGListSkillReleases(t *testing.T) {
 	_, err = env.store.ListSkillReleases(ctx)
 	requireErrorIs(t, err, capability.ErrInvalidInput, "flag-off ListSkillReleases")
 }
+
+// TestCapabilityPGSkillRestartPersistence proves the skill governance facts
+// survive a process restart: after closing every connection pool, freshly
+// opened authority instances still read the persisted release, review and
+// grant (authorization allowed); after a soft revocation a fresh instance
+// refuses the release (release_revoked) and the read-only listing reports the
+// revoked lifecycle. Nothing is cached in process between the instances.
+func TestCapabilityPGSkillRestartPersistence(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+	open := func() (*capability.Store, func()) {
+		store, err := capability.Open(ctx, env.dsn, capability.WithClock(env.clock.Now), capability.WithSkillType(true))
+		requireNoError(t, err, "Open fresh skill store")
+		return store, store.Close
+	}
+
+	first, closeFirst := open()
+	rel, err := first.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireNoError(t, err, "RegisterRelease skill")
+	rev, err := first.RecordReview(ctx, reviewerActor, defaultReviewCmd("rev-restart-1", rel))
+	requireNoError(t, err, "RecordReview skill")
+	subKey := capability.SkillSubKey(skillAssetName)
+	grantCmd := skillGrantCmd("grant-restart-1", rel)
+	_, err = first.Grant(ctx, grantorActor, grantCmd)
+	requireNoError(t, err, "Grant skill")
+	// Restart #1: close every pool of the first instance; a new authority
+	// instance on the same database must see the committed facts.
+	closeFirst()
+	second, closeSecond := open()
+	dec, err := second.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability after restart")
+	checkCapabilityDecision(t, dec, true, contracts.AuthorizationReasonAllowed,
+		string(rel.ReleaseID), string(rev.ReviewID), "grant-restart-1", skillRef(), subKey)
+
+	// Soft revocation, then restart #2: the revocation is durable and the
+	// next decision after the restart refuses the release.
+	_, err = second.RevokeRelease(ctx, revokerActor, capability.RevokeReleaseCommand{
+		RevocationID: "revoke-restart-1", ReleaseID: rel.ReleaseID, Reason: "revoked before restart",
+	})
+	requireNoError(t, err, "RevokeRelease skill")
+	closeSecond()
+	third, closeThird := open()
+	defer closeThird()
+	dec, err = third.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability after revoke + restart")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonReleaseRevoked,
+		string(rel.ReleaseID), "", "", skillRef(), subKey)
+	assets, err := third.ListSkillReleases(ctx)
+	requireNoError(t, err, "ListSkillReleases after restart")
+	if len(assets) != 1 || assets[0].Name != skillAssetName || assets[0].Lifecycle != capability.LifecycleRevoked {
+		t.Fatalf("ListSkillReleases after restart = %+v, want one revoked skill", assets)
+	}
+}
