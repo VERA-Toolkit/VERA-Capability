@@ -36,6 +36,12 @@ All notable changes to `VERA-Capability` are recorded here.
   `builtin` (it names the review source, which is `department` for skills).
   README documents that migration 0003 has no down migration and that rollback
   is the feature flag on the same additive schema.
+- **Read-only skill release listing.** `Store.ListSkillReleases(ctx)` returns
+  every skill release as a `SkillAsset` with the lifecycle derived from the
+  append-only revocation facts, ordered deterministically, flag-gated
+  (`ErrInvalidInput` when `WithSkillType` is off), with one new real-PostgreSQL
+  test covering ordering, tool exclusion, active/revoked derivation and the
+  flag gate. Acceptance `--- PASS:` count is now 49.
 
 ## [Unreleased] — 2026-12-16 — CA-2 std re-review R1/R2
 

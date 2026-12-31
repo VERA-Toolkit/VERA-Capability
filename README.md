@@ -91,7 +91,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-48). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+49). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -538,8 +538,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 48
-`--- PASS:` lines (26 top-level tests + 22 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 49
+`--- PASS:` lines (27 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
@@ -762,6 +762,16 @@ None of the items below is claimed as frozen owner/ADR text.
    - `SkillAsset.Lifecycle` is a value shape only; the stored lifecycle is
      derived from the append-only revocation facts (active until
      `RevokeRelease`), with no archive/review/expiry states.
+   - **Read-only skill release listing (`ListSkillReleases`).** `Store.ListSkillReleases(ctx)`
+     returns every skill release (`SkillAsset`: name, version, body digest,
+     source, derived lifecycle) ordered by `(capability_id, version,
+     release_id)`. It is one read-only query over the existing `releases` and
+     `revocations` tables (no new table, column or state), excludes tool
+     releases, derives `active`/`revoked` from the append-only revocation
+     facts exactly like the authorization path, and refuses with
+     `ErrInvalidInput` while `WithSkillType` is disabled. It carries no body
+     content and grants nothing: availability is still decided by
+     `AuthorizeCapability`.
    - **Rollback.** Migration 0003 ships no down migration and `Open` never
      reverses an applied migration. Rolling back the skill capability is the
      feature flag: deploy a binary without `WithSkillType(true)` (or revert
