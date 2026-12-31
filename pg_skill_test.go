@@ -350,3 +350,61 @@ func TestCapabilityPGSkillReviewReplayRespectsFlag(t *testing.T) {
 	}
 	assertFactCounts(t, env, 2, 2, 0, 0)
 }
+
+// TestCapabilityPGListSkillReleases proves the read-only skill release query:
+// deterministic ordering, derived active/revoked lifecycle, tool releases
+// excluded, and the skill-type flag gate (flag off refuses with input error).
+func TestCapabilityPGListSkillReleases(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+	store := openSkillStore(t, env, true)
+
+	empty, err := store.ListSkillReleases(ctx)
+	requireNoError(t, err, "ListSkillReleases empty")
+	if len(empty) != 0 {
+		t.Fatalf("empty ListSkillReleases = %+v, want no rows", empty)
+	}
+
+	// Tool releases are never part of the skill listing.
+	env.registerDefault()
+	relV1, err := store.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireNoError(t, err, "RegisterRelease skill v1")
+	v2Manifest := skillManifest()
+	v2Manifest.Ref.Version = "v2"
+	v2Manifest.Ref.Digest = "sha256:skill-body-v2"
+	v2Manifest.ReleaseDigest = "sha256:release-skill-v2"
+	relV2, err := store.RegisterRelease(ctx, registrarActor, capability.RegisterReleaseCommand{
+		ReleaseID: "rel-skill-v2",
+		Manifest:  v2Manifest,
+	})
+	requireNoError(t, err, "RegisterRelease skill v2")
+	if _, err := store.RevokeRelease(ctx, revokerActor, capability.RevokeReleaseCommand{
+		RevocationID: "revoke-skill-v2",
+		ReleaseID:    relV2.ReleaseID,
+		Reason:       "superseded in listing test",
+	}); err != nil {
+		t.Fatalf("RevokeRelease skill v2: %v", err)
+	}
+	assets, err := store.ListSkillReleases(ctx)
+	requireNoError(t, err, "ListSkillReleases")
+	if len(assets) != 2 {
+		t.Fatalf("ListSkillReleases = %+v, want two skill rows", assets)
+	}
+	if assets[0].Name != skillAssetName || assets[0].Version != skillAssetVer ||
+		assets[0].BodyDigest != skillBodyHash || assets[0].Source != capability.SkillSourceDepartment ||
+		assets[0].Lifecycle != capability.LifecycleActive {
+		t.Fatalf("assets[0] = %+v, want active v1 department skill", assets[0])
+	}
+	if assets[1].Version != "v2" || assets[1].BodyDigest != "sha256:skill-body-v2" ||
+		assets[1].Lifecycle != capability.LifecycleRevoked {
+		t.Fatalf("assets[1] = %+v, want revoked v2 skill", assets[1])
+	}
+	if assets[0].Ref() != skillRef() {
+		t.Fatalf("assets[0].Ref() = %+v, want %+v", assets[0].Ref(), skillRef())
+	}
+	_ = relV1
+
+	// The default flag-off store refuses the skill-only read path.
+	_, err = env.store.ListSkillReleases(ctx)
+	requireErrorIs(t, err, capability.ErrInvalidInput, "flag-off ListSkillReleases")
+}
