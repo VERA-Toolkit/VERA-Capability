@@ -60,6 +60,7 @@ func TestSkillAssetContract(t *testing.T) {
 	validRefs := []CapabilityRef{
 		{Type: CapabilityTypeTool, ID: "read_file", Version: "v1", Digest: "sha256:tool"},
 		{Type: CapabilityTypeSkill, ID: "release-notes", Version: "v1", Digest: "sha256:body"},
+		{Type: CapabilityTypeMCP, ID: "search:query", Version: "v1", Digest: "sha256:tool"},
 	}
 	for _, ref := range validRefs {
 		if err := ref.Validate(); err != nil {
@@ -67,7 +68,7 @@ func TestSkillAssetContract(t *testing.T) {
 		}
 	}
 	badRefs := []CapabilityRef{
-		{Type: "mcp", ID: "x", Version: "v1", Digest: "sha256:d"},
+		{Type: "plugin", ID: "x", Version: "v1", Digest: "sha256:d"},
 		{Type: "", ID: "x", Version: "v1", Digest: "sha256:d"},
 		{Type: CapabilityTypeSkill, ID: " ", Version: "v1", Digest: "sha256:d"},
 		{Type: CapabilityTypeSkill, ID: "x", Version: "", Digest: "sha256:d"},
@@ -246,7 +247,12 @@ func TestValidateGrantSubKeyForType(t *testing.T) {
 	}
 	requireInvalidInput(t, validateGrantSubKeyForType(CapabilityTypeTool, "skill:read_file", "read_file"), "tool release with skill sub_key")
 	requireInvalidInput(t, validateGrantSubKeyForType(CapabilityTypeSkill, "tool:release-notes", "release-notes"), "skill release with tool sub_key")
-	requireInvalidInput(t, validateGrantSubKeyForType("mcp", "tool:x", "x"), "unknown release type")
+	if err := validateGrantSubKeyForType(CapabilityTypeMCP, "mcp:search", "search"); err != nil {
+		t.Fatalf("mcp sub_key rejected: %v", err)
+	}
+	requireInvalidInput(t, validateGrantSubKeyForType(CapabilityTypeMCP, "mcp:other", "search"), "mcp release with wrong tool sub_key")
+	requireInvalidInput(t, validateGrantSubKeyForType(CapabilityTypeMCP, "tool:search", "search"), "mcp release with tool sub_key")
+	requireInvalidInput(t, validateGrantSubKeyForType("plugin", "tool:x", "x"), "unknown release type")
 }
 
 func TestValidateAuthorizeCapabilityInput(t *testing.T) {
@@ -266,7 +272,7 @@ func TestValidateAuthorizeCapabilityInput(t *testing.T) {
 		t.Fatalf("skill ref flag on rejected: %v", err)
 	}
 	requireInvalidInput(t, validateAuthorizeCapabilityInput(caller, skillRef, "tool:release-notes", true), "skill ref with tool sub_key")
-	requireInvalidInput(t, validateAuthorizeCapabilityInput(caller, CapabilityRef{Type: "mcp", ID: "x", Version: "v1", Digest: "d"}, "skill:x", true), "unknown ref type")
+	requireInvalidInput(t, validateAuthorizeCapabilityInput(caller, CapabilityRef{Type: "plugin", ID: "x", Version: "v1", Digest: "d"}, "skill:x", true), "unknown ref type")
 	requireInvalidInput(t, validateAuthorizeCapabilityInput(caller, CapabilityRef{Type: CapabilityTypeSkill, ID: "x", Version: "v1"}, "skill:x", true), "blank digest")
 	requireInvalidInput(t, validateAuthorizeCapabilityInput(contracts.TrustedCaller{}, skillRef, "skill:release-notes", true), "missing caller")
 }

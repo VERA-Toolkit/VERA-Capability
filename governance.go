@@ -20,6 +20,9 @@ func (s *Store) requireReleaseTypeEnabled(rel Release) error {
 	if rel.Manifest.CapabilityType == CapabilityTypeSkill && !s.skillTypeEnabled {
 		return invalidInput("capability_type %q is not enabled", CapabilityTypeSkill)
 	}
+	if rel.Manifest.CapabilityType == CapabilityTypeMCP && !s.mcpTypeEnabled {
+		return invalidInput("capability_type %q is not enabled", CapabilityTypeMCP)
+	}
 	return nil
 }
 
@@ -35,7 +38,7 @@ func (s *Store) RegisterRelease(ctx context.Context, actor TrustedActor, cmd Reg
 	if err != nil {
 		return Release{}, err
 	}
-	if err := validateReleaseCommand(cmd, s.skillTypeEnabled); err != nil {
+	if err := validateReleaseCommandWithFlags(cmd, s.skillTypeEnabled, s.mcpTypeEnabled); err != nil {
 		return Release{}, err
 	}
 	now := s.now()
@@ -167,11 +170,14 @@ func (s *Store) RecordReview(ctx context.Context, actor TrustedActor, cmd Record
 	if err != nil {
 		return ReviewRecord{}, err
 	}
-	if err := validateReviewCommand(cmd); err != nil {
+	if err := validateReviewCommandShape(cmd); err != nil {
 		return ReviewRecord{}, err
 	}
 	rel, err := s.reviewRelease(ctx, cmd.ReleaseID)
 	if err != nil {
+		return ReviewRecord{}, err
+	}
+	if err := validateReviewCommandForReleaseType(cmd, rel.Manifest.CapabilityType, s.mcpTypeEnabled); err != nil {
 		return ReviewRecord{}, err
 	}
 	now := s.now()
@@ -231,7 +237,7 @@ func (s *Store) Grant(ctx context.Context, actor TrustedActor, cmd GrantCommand)
 	if err != nil {
 		return Grant{}, err
 	}
-	if err := validateGrantCommand(cmd, s.skillTypeEnabled); err != nil {
+	if err := validateGrantCommandWithFlags(cmd, s.skillTypeEnabled, s.mcpTypeEnabled); err != nil {
 		return Grant{}, err
 	}
 	now := s.now()

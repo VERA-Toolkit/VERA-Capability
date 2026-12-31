@@ -90,6 +90,23 @@ func validateCapabilityRef(ref contracts.CapabilityToolRef) error {
 }
 
 func validateReleaseCommand(cmd RegisterReleaseCommand, skillEnabled bool) error {
+	return validateReleaseCommandWithFlags(cmd, skillEnabled, false)
+}
+
+func allowedCapabilityTypesMessage(skillEnabled, mcpEnabled bool) string {
+	switch {
+	case skillEnabled && mcpEnabled:
+		return fmt.Sprintf("%q, %q or %q", CapabilityTypeTool, CapabilityTypeSkill, CapabilityTypeMCP)
+	case skillEnabled:
+		return fmt.Sprintf("%q or %q", CapabilityTypeTool, CapabilityTypeSkill)
+	case mcpEnabled:
+		return fmt.Sprintf("%q or %q", CapabilityTypeTool, CapabilityTypeMCP)
+	default:
+		return fmt.Sprintf("%q", CapabilityTypeTool)
+	}
+}
+
+func validateReleaseCommandWithFlags(cmd RegisterReleaseCommand, skillEnabled, mcpEnabled bool) error {
 	if isBlank(string(cmd.ReleaseID)) {
 		return invalidInput("release_id is required")
 	}
@@ -101,13 +118,15 @@ func validateReleaseCommand(cmd RegisterReleaseCommand, skillEnabled bool) error
 	case CapabilityTypeTool:
 	case CapabilityTypeSkill:
 		if !skillEnabled {
-			return invalidInput("capability_type must be %q", CapabilityTypeTool)
+			return invalidInput("capability_type must be %s", allowedCapabilityTypesMessage(skillEnabled, mcpEnabled))
 		}
+	case CapabilityTypeMCP:
+		if !mcpEnabled {
+			return invalidInput("capability_type must be %s", allowedCapabilityTypesMessage(skillEnabled, mcpEnabled))
+		}
+		return invalidInput("mcp releases must be registered with RegisterMCPServerRelease")
 	default:
-		if !skillEnabled {
-			return invalidInput("capability_type must be %q", CapabilityTypeTool)
-		}
-		return invalidInput("capability_type must be %q or %q", CapabilityTypeTool, CapabilityTypeSkill)
+		return invalidInput("capability_type must be %s", allowedCapabilityTypesMessage(skillEnabled, mcpEnabled))
 	}
 	if isBlank(m.CapabilityID) {
 		return invalidInput("capability_id is required")
@@ -138,6 +157,13 @@ func validateReleaseCommand(cmd RegisterReleaseCommand, skillEnabled bool) error
 }
 
 func validateReviewCommand(cmd RecordReviewCommand) error {
+	if err := validateReviewCommandShape(cmd); err != nil {
+		return err
+	}
+	return validateReviewF4ForType(cmd, CapabilityTypeTool)
+}
+
+func validateReviewCommandShape(cmd RecordReviewCommand) error {
 	if isBlank(string(cmd.ReviewID)) {
 		return invalidInput("review_id is required")
 	}
@@ -170,6 +196,46 @@ func validateReviewCommand(cmd RecordReviewCommand) error {
 			return fmt.Errorf("%w: a review cannot supersede itself", ErrSupersedesInvalid)
 		}
 	}
+	return nil
+}
+
+// validateReviewCommandForReleaseType applies the review field rules for the
+// stored release type. Tool and skill reviews keep the existing NULL-only F4
+// rule; MCP reviews bind the reviewed server snapshot and may populate the
+// F4 evidence columns.
+func validateReviewCommandForReleaseType(cmd RecordReviewCommand, capabilityType string, mcpEnabled bool) error {
+	if err := validateReviewCommandShape(cmd); err != nil {
+		return err
+	}
+	if capabilityType == CapabilityTypeMCP {
+		if !mcpEnabled {
+			return invalidInput("capability_type %q is not enabled", CapabilityTypeMCP)
+		}
+		if cmd.AssetSnapshotRef == nil || isBlank(*cmd.AssetSnapshotRef) {
+			return invalidInput("asset_snapshot_ref is required for mcp reviews")
+		}
+		fields := []struct {
+			name  string
+			value *string
+		}{
+			{"asset_digest", cmd.AssetDigest},
+			{"asset_snapshot_ref", cmd.AssetSnapshotRef},
+			{"supplier_ref", cmd.SupplierRef},
+			{"transport_kind", cmd.TransportKind},
+			{"credential_ref", cmd.CredentialRef},
+			{"conditions", cmd.Conditions},
+		}
+		for _, field := range fields {
+			if field.value != nil && isBlank(*field.value) {
+				return invalidInput("%s must not be blank when present", field.name)
+			}
+		}
+		return nil
+	}
+	return validateReviewF4ForType(cmd, capabilityType)
+}
+
+func validateReviewF4ForType(cmd RecordReviewCommand, capabilityType string) error {
 	f4 := []struct {
 		name  string
 		value *string
@@ -190,6 +256,10 @@ func validateReviewCommand(cmd RecordReviewCommand) error {
 }
 
 func validateGrantCommand(cmd GrantCommand, skillEnabled bool) error {
+	return validateGrantCommandWithFlags(cmd, skillEnabled, false)
+}
+
+func validateGrantCommandWithFlags(cmd GrantCommand, skillEnabled, mcpEnabled bool) error {
 	if isBlank(string(cmd.GrantID)) {
 		return invalidInput("grant_id is required")
 	}
@@ -209,19 +279,24 @@ func validateGrantCommand(cmd GrantCommand, skillEnabled bool) error {
 	}
 	toolKey := ToolSubKey(cmd.Ref.ToolName)
 	skillKey := SkillSubKey(cmd.Ref.ToolName)
-	switch cmd.SubKey {
-	case toolKey:
+	mcpKey := MCPSubKey(cmd.Ref.ToolName)
+	switch {
+	case cmd.SubKey == toolKey:
 		return nil
-	case skillKey:
-		if !skillEnabled {
-			return invalidInput("sub_key must equal %q", toolKey)
-		}
+	case cmd.SubKey == skillKey && skillEnabled:
 		return nil
-	default:
-		if !skillEnabled {
-			return invalidInput("sub_key must equal %q", toolKey)
-		}
+	case cmd.SubKey == mcpKey && mcpEnabled:
+		return nil
+	}
+	switch {
+	case skillEnabled && mcpEnabled:
+		return invalidInput("sub_key must equal %q, %q or %q", toolKey, skillKey, mcpKey)
+	case skillEnabled:
 		return invalidInput("sub_key must equal %q or %q", toolKey, skillKey)
+	case mcpEnabled:
+		return invalidInput("sub_key must equal %q or %q", toolKey, mcpKey)
+	default:
+		return invalidInput("sub_key must equal %q", toolKey)
 	}
 }
 
@@ -238,6 +313,10 @@ func validateGrantSubKeyForType(releaseType, subKey, assetName string) error {
 		if subKey != SkillSubKey(assetName) {
 			return invalidInput("sub_key must equal %q", SkillSubKey(assetName))
 		}
+	case CapabilityTypeMCP:
+		if subKey != MCPSubKey(assetName) {
+			return invalidInput("sub_key must equal %q", MCPSubKey(assetName))
+		}
 	default:
 		return invalidInput("unknown capability_type %q", releaseType)
 	}
@@ -248,11 +327,18 @@ func validateGrantSubKeyForType(releaseType, subKey, assetName string) error {
 // authorize port. Skill references are invalid while the skill type flag is
 // disabled, which yields the deterministic capability_input_invalid refusal.
 func validateAuthorizeCapabilityInput(caller contracts.TrustedCaller, ref CapabilityRef, subKey string, skillEnabled bool) error {
+	return validateAuthorizeCapabilityInputWithFlags(caller, ref, subKey, skillEnabled, false)
+}
+
+func validateAuthorizeCapabilityInputWithFlags(caller contracts.TrustedCaller, ref CapabilityRef, subKey string, skillEnabled, mcpEnabled bool) error {
 	if err := ref.Validate(); err != nil {
 		return err
 	}
 	if ref.Type == CapabilityTypeSkill && !skillEnabled {
 		return invalidInput("capability_type %q is not enabled", CapabilityTypeSkill)
+	}
+	if ref.Type == CapabilityTypeMCP && !mcpEnabled {
+		return invalidInput("capability_type %q is not enabled", CapabilityTypeMCP)
 	}
 	if err := validateCaller(caller); err != nil {
 		return err
@@ -266,8 +352,27 @@ func validateAuthorizeCapabilityInput(caller contracts.TrustedCaller, ref Capabi
 		if subKey != SkillSubKey(ref.ID) {
 			return invalidInput("sub_key must equal %q", SkillSubKey(ref.ID))
 		}
+	case CapabilityTypeMCP:
+		serverID, toolName, ok := splitMCPCapabilityID(ref.ID)
+		if !ok {
+			return invalidInput("ref.id must equal \"<server_id>:<tool_name>\" for mcp capabilities")
+		}
+		if err := ValidateMCPToolIdentity(serverID, toolName); err != nil {
+			return err
+		}
+		if subKey != MCPSubKey(toolName) {
+			return invalidInput("sub_key must equal %q", MCPSubKey(toolName))
+		}
 	}
 	return nil
+}
+
+func splitMCPCapabilityID(id string) (string, string, bool) {
+	serverID, toolName, found := strings.Cut(id, ":")
+	if !found || serverID == "" || toolName == "" {
+		return "", "", false
+	}
+	return serverID, toolName, true
 }
 
 func validateRevocation(revocationID contracts.RevocationID, targetID, reason string) error {
@@ -311,4 +416,60 @@ func canonicalTimePtr(t *time.Time) *time.Time {
 	}
 	c := canonicalTime(*t)
 	return &c
+}
+
+func validateMCPServerReleaseCommand(cmd RegisterMCPServerReleaseCommand, mcpEnabled bool) error {
+	if !mcpEnabled {
+		return invalidInput("capability_type %q is not enabled", CapabilityTypeMCP)
+	}
+	if isBlank(string(cmd.ReleaseID)) {
+		return invalidInput("release_id is required")
+	}
+	if isBlank(cmd.ServerID) {
+		return invalidInput("server_id is required")
+	}
+	if isBlank(cmd.Version) {
+		return invalidInput("version is required")
+	}
+	if isBlank(cmd.ReleaseDigest) {
+		return invalidInput("release_digest is required")
+	}
+	switch cmd.SourceKind {
+	case SourceKindOperations, SourceKindSupplier:
+	default:
+		return invalidInput("source_kind must be %q or %q", SourceKindOperations, SourceKindSupplier)
+	}
+	if isBlank(cmd.Owner) {
+		return invalidInput("owner is required")
+	}
+	if err := contracts.ValidateCapabilityAlias(cmd.DisplayAlias); err != nil {
+		return invalidInput("display_alias: %v", err)
+	}
+	if len(cmd.Tools) == 0 {
+		return invalidInput("tools must contain at least one tool")
+	}
+	seen := make(map[string]struct{}, len(cmd.Tools))
+	for _, tool := range cmd.Tools {
+		if err := ValidateMCPToolIdentity(cmd.ServerID, tool.ToolName); err != nil {
+			return err
+		}
+		if isBlank(tool.ToolDigest) {
+			return invalidInput("tool_digest is required for tool %q", tool.ToolName)
+		}
+		if _, exists := seen[tool.ToolName]; exists {
+			return invalidInput("duplicate tool_name %q", tool.ToolName)
+		}
+		seen[tool.ToolName] = struct{}{}
+	}
+	return nil
+}
+
+func validateMCPServerVersionRevocation(cmd RevokeMCPServerVersionCommand) error {
+	if isBlank(cmd.ServerID) {
+		return invalidInput("server_id is required")
+	}
+	if isBlank(cmd.Version) {
+		return invalidInput("version is required")
+	}
+	return validateRevocation(cmd.RevocationID, cmd.ServerID+"@"+cmd.Version, cmd.Reason)
 }

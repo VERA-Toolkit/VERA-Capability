@@ -22,7 +22,7 @@ WITH rel AS (
     SELECT release_id, registered_by_actor, release_digest, tool_digest
     FROM capability.releases
     WHERE server_id = $1 AND version = $2 AND tool_name = $3 AND tool_digest = $4
-      AND capability_type = 'tool'
+      AND capability_type = $9
 ),
 latest_review AS (
     SELECT r.review_id, r.verdict, r.valid_until, r.reviewer_actor, r.release_digest, r.tool_digest
@@ -156,10 +156,11 @@ LEFT JOIN latest_review lr ON true`
 // binds only objects determined up to its failing step (see README table).
 func (s *Store) Authorize(ctx context.Context, caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (contracts.AuthorizationDecision, error) {
 	now := s.now()
-	if err := validateAuthorizeInput(caller, ref, subKey); err != nil {
+	if err := validateAuthorizeInputWithFlags(caller, ref, subKey, s.mcpTypeEnabled); err != nil {
 		return denyDecision(now, ref, subKey, contracts.AuthorizationReasonInputInvalid), nil
 	}
-	facts, err := s.readAuthorizationFacts(ctx, caller, ref, subKey)
+	facts, err := s.readAuthorizationFacts(ctx, caller, ref, subKey,
+		authorizationTypeForSubKey(ref.ToolName, subKey))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return denyDecision(now, ref, subKey, contracts.AuthorizationReasonReleaseUnknown), nil
@@ -170,16 +171,33 @@ func (s *Store) Authorize(ctx context.Context, caller contracts.TrustedCaller, r
 }
 
 func validateAuthorizeInput(caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) error {
+	return validateAuthorizeInputWithFlags(caller, ref, subKey, false)
+}
+
+func validateAuthorizeInputWithFlags(caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string, mcpEnabled bool) error {
 	if err := validateCapabilityRef(ref); err != nil {
 		return err
 	}
 	if err := validateCaller(caller); err != nil {
 		return err
 	}
-	if subKey != ToolSubKey(ref.ToolName) {
-		return invalidInput("sub_key must equal %q", ToolSubKey(ref.ToolName))
+	if subKey == ToolSubKey(ref.ToolName) {
+		return nil
 	}
-	return nil
+	if mcpEnabled && subKey == MCPSubKey(ref.ToolName) {
+		return nil
+	}
+	if mcpEnabled {
+		return invalidInput("sub_key must equal %q or %q", ToolSubKey(ref.ToolName), MCPSubKey(ref.ToolName))
+	}
+	return invalidInput("sub_key must equal %q", ToolSubKey(ref.ToolName))
+}
+
+func authorizationTypeForSubKey(toolName, subKey string) string {
+	if subKey == MCPSubKey(toolName) {
+		return CapabilityTypeMCP
+	}
+	return CapabilityTypeTool
 }
 
 type authorizationFacts struct {
@@ -199,13 +217,13 @@ type authorizationFacts struct {
 	reviewToolDigest    sql.NullString
 }
 
-func (s *Store) readAuthorizationFacts(ctx context.Context, caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (authorizationFacts, error) {
+func (s *Store) readAuthorizationFacts(ctx context.Context, caller contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey, capabilityType string) (authorizationFacts, error) {
 	var f authorizationFacts
 	roles := make([]string, len(caller.Roles))
 	copy(roles, caller.Roles)
 	err := s.pool.QueryRow(ctx, authorizeSQL,
 		ref.ServerID, ref.Version, ref.ToolName, ref.Digest,
-		subKey, caller.Scope, caller.Subject, roles,
+		subKey, caller.Scope, caller.Subject, roles, capabilityType,
 	).Scan(&f.releaseID, &f.registeredByActor, &f.releaseDigest, &f.toolDigest,
 		&f.releaseRevoked, &f.matchingGrantCount, &f.activeGrantID, &f.topGrantID,
 		&f.reviewID, &f.verdict, &f.validUntil, &f.reviewReviewer,
@@ -242,7 +260,7 @@ func (s *Store) readCapabilityAuthorizationFacts(ctx context.Context, caller con
 // errors return the zero decision plus a wrapped error (fail closed).
 func (s *Store) AuthorizeCapability(ctx context.Context, caller contracts.TrustedCaller, ref CapabilityRef, subKey string) (CapabilityDecision, error) {
 	now := s.now()
-	if err := validateAuthorizeCapabilityInput(caller, ref, subKey, s.skillTypeEnabled); err != nil {
+	if err := validateAuthorizeCapabilityInputWithFlags(caller, ref, subKey, s.skillTypeEnabled, s.mcpTypeEnabled); err != nil {
 		return denyCapabilityDecision(now, ref, subKey, contracts.AuthorizationReasonInputInvalid), nil
 	}
 	facts, err := s.readCapabilityAuthorizationFacts(ctx, caller, ref, subKey)
