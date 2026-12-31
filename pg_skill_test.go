@@ -408,3 +408,162 @@ func TestCapabilityPGListSkillReleases(t *testing.T) {
 	_, err = env.store.ListSkillReleases(ctx)
 	requireErrorIs(t, err, capability.ErrInvalidInput, "flag-off ListSkillReleases")
 }
+
+// TestCapabilityPGSkillRestartPersistence proves the skill governance facts
+// survive a process restart: after closing every connection pool, freshly
+// opened authority instances still read the persisted release, review and
+// grant (authorization allowed); after a soft revocation a fresh instance
+// refuses the release (release_revoked) and the read-only listing reports the
+// revoked lifecycle. Nothing is cached in process between the instances.
+func TestCapabilityPGSkillRestartPersistence(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+	open := func() (*capability.Store, func()) {
+		store, err := capability.Open(ctx, env.dsn, capability.WithClock(env.clock.Now), capability.WithSkillType(true))
+		requireNoError(t, err, "Open fresh skill store")
+		return store, store.Close
+	}
+
+	first, closeFirst := open()
+	rel, err := first.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireNoError(t, err, "RegisterRelease skill")
+	rev, err := first.RecordReview(ctx, reviewerActor, defaultReviewCmd("rev-restart-1", rel))
+	requireNoError(t, err, "RecordReview skill")
+	subKey := capability.SkillSubKey(skillAssetName)
+	grantCmd := skillGrantCmd("grant-restart-1", rel)
+	_, err = first.Grant(ctx, grantorActor, grantCmd)
+	requireNoError(t, err, "Grant skill")
+	// Restart #1: close every pool of the first instance; a new authority
+	// instance on the same database must see the committed facts.
+	closeFirst()
+	second, closeSecond := open()
+	dec, err := second.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability after restart")
+	checkCapabilityDecision(t, dec, true, contracts.AuthorizationReasonAllowed,
+		string(rel.ReleaseID), string(rev.ReviewID), "grant-restart-1", skillRef(), subKey)
+
+	// Soft revocation, then restart #2: the revocation is durable and the
+	// next decision after the restart refuses the release.
+	_, err = second.RevokeRelease(ctx, revokerActor, capability.RevokeReleaseCommand{
+		RevocationID: "revoke-restart-1", ReleaseID: rel.ReleaseID, Reason: "revoked before restart",
+	})
+	requireNoError(t, err, "RevokeRelease skill")
+	closeSecond()
+	third, closeThird := open()
+	defer closeThird()
+	dec, err = third.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability after revoke + restart")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonReleaseRevoked,
+		string(rel.ReleaseID), "", "", skillRef(), subKey)
+	assets, err := third.ListSkillReleases(ctx)
+	requireNoError(t, err, "ListSkillReleases after restart")
+	if len(assets) != 1 || assets[0].Name != skillAssetName || assets[0].Lifecycle != capability.LifecycleRevoked {
+		t.Fatalf("ListSkillReleases after restart = %+v, want one revoked skill", assets)
+	}
+}
+
+// TestCapabilityPGSkillAuthorizationRefusals pins the skill authorization
+// refusal arms on the real authority: an unknown skill release
+// (release_unknown), a reviewed release without a grant (grant_missing), a
+// grant for another scope or subject (grant_missing), a new version without its
+// own grant (no inheritance), a rejected review (review_rejected) and the
+// self-review role gate.
+func TestCapabilityPGSkillAuthorizationRefusals(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+	store := openSkillStore(t, env, true)
+	subKey := capability.SkillSubKey(skillAssetName)
+
+	// R1: an unregistered (skill, id, version) is unknown.
+	unknown := skillRef()
+	unknown.Version = "v9"
+	dec, err := store.AuthorizeCapability(ctx, runtimeCaller(), unknown, subKey)
+	requireNoError(t, err, "AuthorizeCapability unknown skill")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonReleaseUnknown, "", "", "", unknown, subKey)
+
+	// R2: registered + reviewed, no grant -> grant_missing.
+	relV1, err := store.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireNoError(t, err, "RegisterRelease v1")
+	revV1, err := store.RecordReview(ctx, reviewerActor, defaultReviewCmd("rev-refusal-v1", relV1))
+	requireNoError(t, err, "RecordReview v1")
+	dec, err = store.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability no grant")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonGrantMissing,
+		string(relV1.ReleaseID), string(revV1.ReviewID), "", skillRef(), subKey)
+
+	// Grant for the scope and role -> allowed; a different scope or subject
+	// is refused with grant_missing.
+	_, err = store.Grant(ctx, grantorActor, skillGrantCmd("grant-refusal-v1", relV1))
+	requireNoError(t, err, "Grant v1")
+	dec, err = store.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability granted")
+	checkCapabilityDecision(t, dec, true, contracts.AuthorizationReasonAllowed,
+		string(relV1.ReleaseID), string(revV1.ReviewID), "grant-refusal-v1", skillRef(), subKey)
+
+	wrongScope := runtimeCaller()
+	wrongScope.Scope = "scope-other"
+	dec, err = store.AuthorizeCapability(ctx, wrongScope, skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability wrong scope")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonGrantMissing,
+		string(relV1.ReleaseID), string(revV1.ReviewID), "", skillRef(), subKey)
+
+	wrongSubject := runtimeCaller()
+	wrongSubject.Subject = "service:other"
+	dec, err = store.AuthorizeCapability(ctx, wrongSubject, skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability wrong subject")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonGrantMissing,
+		string(relV1.ReleaseID), string(revV1.ReviewID), "", skillRef(), subKey)
+
+	// R4: a new version with its own review but no new grant does not inherit
+	// the v1 grant.
+	v2Manifest := skillManifest()
+	v2Manifest.Ref.Version = "v2"
+	v2Manifest.Ref.Digest = "sha256:skill-body-v2"
+	v2Manifest.ReleaseDigest = "sha256:release-skill-v2"
+	relV2, err := store.RegisterRelease(ctx, registrarActor, capability.RegisterReleaseCommand{
+		ReleaseID: "rel-skill-refusal-v2", Manifest: v2Manifest,
+	})
+	requireNoError(t, err, "RegisterRelease v2")
+	_, err = store.RecordReview(ctx, reviewerActor, capability.RecordReviewCommand{
+		ReviewID: "rev-refusal-v2", ReleaseID: relV2.ReleaseID,
+		ReleaseDigest: v2Manifest.ReleaseDigest, ToolDigest: v2Manifest.Ref.Digest,
+		Verdict: capability.VerdictApproved, RuleVersion: "skill-review-v1", EvidenceDigest: "sha256:evidence-v2",
+	})
+	requireNoError(t, err, "RecordReview v2")
+	refV2 := skillRef()
+	refV2.Version = "v2"
+	refV2.Digest = "sha256:skill-body-v2"
+	dec, err = store.AuthorizeCapability(ctx, runtimeCaller(), refV2, subKey)
+	requireNoError(t, err, "AuthorizeCapability v2 no grant")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonGrantMissing,
+		string(relV2.ReleaseID), "rev-refusal-v2", "", refV2, subKey)
+
+	// R6: a rejected review refuses the release (review_rejected).
+	v3Manifest := skillManifest()
+	v3Manifest.Ref.Version = "v3"
+	v3Manifest.Ref.Digest = "sha256:skill-body-v3"
+	v3Manifest.ReleaseDigest = "sha256:release-skill-v3"
+	relV3, err := store.RegisterRelease(ctx, registrarActor, capability.RegisterReleaseCommand{
+		ReleaseID: "rel-skill-refusal-v3", Manifest: v3Manifest,
+	})
+	requireNoError(t, err, "RegisterRelease v3")
+	_, err = store.RecordReview(ctx, reviewerActor, capability.RecordReviewCommand{
+		ReviewID: "rev-refusal-v3", ReleaseID: relV3.ReleaseID,
+		ReleaseDigest: v3Manifest.ReleaseDigest, ToolDigest: v3Manifest.Ref.Digest,
+		Verdict: capability.VerdictRejected, RuleVersion: "skill-review-v1", EvidenceDigest: "sha256:evidence-v3",
+	})
+	requireNoError(t, err, "RecordReview v3 rejected")
+	refV3 := skillRef()
+	refV3.Version = "v3"
+	refV3.Digest = "sha256:skill-body-v3"
+	dec, err = store.AuthorizeCapability(ctx, runtimeCaller(), refV3, subKey)
+	requireNoError(t, err, "AuthorizeCapability v3 rejected review")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonReviewRejected,
+		string(relV3.ReleaseID), "rev-refusal-v3", "", refV3, subKey)
+
+	// R6 role gate: the registrar cannot review its own release even when the
+	// actor carries the reviewer role under the same subject.
+	selfReviewer := capability.TrustedActor{Subject: registrarActor.Subject, Roles: []string{capability.RoleReviewer}}
+	_, err = store.RecordReview(ctx, selfReviewer, defaultReviewCmd("rev-self-review", relV1))
+	requireErrorIs(t, err, capability.ErrSelfReview, "self-review refused")
+}

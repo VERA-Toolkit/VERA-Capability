@@ -42,6 +42,18 @@ All notable changes to `VERA-Capability` are recorded here.
   (`ErrInvalidInput` when `WithSkillType` is off), with one new real-PostgreSQL
   test covering ordering, tool exclusion, active/revoked derivation and the
   flag gate. Acceptance `--- PASS:` count is now 49.
+- **Skill restart persistence test.** `TestCapabilityPGSkillRestartPersistence`
+  closes every connection pool and reopens fresh authority instances: the
+  persisted release, review and grant still authorize the skill after the
+  first restart; a soft revocation is durable and a fresh instance refuses the
+  release with `release_revoked` while `ListSkillReleases` reports the revoked
+  lifecycle. Acceptance `--- PASS:` count is now 50.
+- **Skill authorization refusal arms test.**
+  `TestCapabilityPGSkillAuthorizationRefusals` covers the real-authority
+  refusals for skills: `release_unknown`, `grant_missing` (no grant, wrong
+  scope, wrong subject), no grant inheritance by a new version,
+  `review_rejected` and the self-review role gate. Acceptance `--- PASS:` count
+  is now 51.
 
 ## [Unreleased] — 2026-12-16 — CA-2 std re-review R1/R2
 
