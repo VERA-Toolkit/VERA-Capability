@@ -89,7 +89,7 @@ func validateCapabilityRef(ref contracts.CapabilityToolRef) error {
 	return nil
 }
 
-func validateReleaseCommand(cmd RegisterReleaseCommand) error {
+func validateReleaseCommand(cmd RegisterReleaseCommand, skillEnabled bool) error {
 	if isBlank(string(cmd.ReleaseID)) {
 		return invalidInput("release_id is required")
 	}
@@ -97,16 +97,32 @@ func validateReleaseCommand(cmd RegisterReleaseCommand) error {
 	if err := validateCapabilityRef(m.Ref); err != nil {
 		return err
 	}
-	if m.CapabilityType != CapabilityTypeTool {
-		return invalidInput("capability_type must be %q", CapabilityTypeTool)
+	switch m.CapabilityType {
+	case CapabilityTypeTool:
+	case CapabilityTypeSkill:
+		if !skillEnabled {
+			return invalidInput("capability_type must be %q", CapabilityTypeTool)
+		}
+	default:
+		if !skillEnabled {
+			return invalidInput("capability_type must be %q", CapabilityTypeTool)
+		}
+		return invalidInput("capability_type must be %q or %q", CapabilityTypeTool, CapabilityTypeSkill)
 	}
 	if isBlank(m.CapabilityID) {
 		return invalidInput("capability_id is required")
 	}
 	if m.CapabilityID != m.Ref.ToolName {
+		if m.CapabilityType == CapabilityTypeSkill {
+			return invalidInput("capability_id must equal ref.tool_name (the asset name) for skill releases")
+		}
 		return invalidInput("capability_id must equal ref.tool_name for single-tool releases")
 	}
-	if m.SourceKind != SourceKindBuiltin {
+	if m.CapabilityType == CapabilityTypeSkill {
+		if m.SourceKind != SourceKindDepartment {
+			return invalidInput("source_kind must be %q for skill releases", SourceKindDepartment)
+		}
+	} else if m.SourceKind != SourceKindBuiltin {
 		return invalidInput("source_kind must be %q", SourceKindBuiltin)
 	}
 	if isBlank(m.Owner) {
@@ -173,7 +189,7 @@ func validateReviewCommand(cmd RecordReviewCommand) error {
 	return nil
 }
 
-func validateGrantCommand(cmd GrantCommand) error {
+func validateGrantCommand(cmd GrantCommand, skillEnabled bool) error {
 	if isBlank(string(cmd.GrantID)) {
 		return invalidInput("grant_id is required")
 	}
@@ -191,8 +207,65 @@ func validateGrantCommand(cmd GrantCommand) error {
 	if err := validateCapabilityRef(cmd.Ref); err != nil {
 		return err
 	}
-	if cmd.SubKey != ToolSubKey(cmd.Ref.ToolName) {
-		return invalidInput("sub_key must equal %q", ToolSubKey(cmd.Ref.ToolName))
+	toolKey := ToolSubKey(cmd.Ref.ToolName)
+	skillKey := SkillSubKey(cmd.Ref.ToolName)
+	switch cmd.SubKey {
+	case toolKey:
+		return nil
+	case skillKey:
+		if !skillEnabled {
+			return invalidInput("sub_key must equal %q", toolKey)
+		}
+		return nil
+	default:
+		if !skillEnabled {
+			return invalidInput("sub_key must equal %q", toolKey)
+		}
+		return invalidInput("sub_key must equal %q or %q", toolKey, skillKey)
+	}
+}
+
+// validateGrantSubKeyForType enforces that a grant's sub_key prefix matches
+// the stored release's capability_type. The grant insert trigger pins the same
+// rule at the database level.
+func validateGrantSubKeyForType(releaseType, subKey, assetName string) error {
+	switch releaseType {
+	case CapabilityTypeTool:
+		if subKey != ToolSubKey(assetName) {
+			return invalidInput("sub_key must equal %q", ToolSubKey(assetName))
+		}
+	case CapabilityTypeSkill:
+		if subKey != SkillSubKey(assetName) {
+			return invalidInput("sub_key must equal %q", SkillSubKey(assetName))
+		}
+	default:
+		return invalidInput("unknown capability_type %q", releaseType)
+	}
+	return nil
+}
+
+// validateAuthorizeCapabilityInput validates the neutral type-routed
+// authorize port. Skill references are invalid while the skill type flag is
+// disabled, which yields the deterministic capability_input_invalid refusal.
+func validateAuthorizeCapabilityInput(caller contracts.TrustedCaller, ref CapabilityRef, subKey string, skillEnabled bool) error {
+	if err := ref.Validate(); err != nil {
+		return err
+	}
+	if ref.Type == CapabilityTypeSkill && !skillEnabled {
+		return invalidInput("capability_type %q is not enabled", CapabilityTypeSkill)
+	}
+	if err := validateCaller(caller); err != nil {
+		return err
+	}
+	switch ref.Type {
+	case CapabilityTypeTool:
+		if subKey != ToolSubKey(ref.ID) {
+			return invalidInput("sub_key must equal %q", ToolSubKey(ref.ID))
+		}
+	case CapabilityTypeSkill:
+		if subKey != SkillSubKey(ref.ID) {
+			return invalidInput("sub_key must equal %q", SkillSubKey(ref.ID))
+		}
 	}
 	return nil
 }

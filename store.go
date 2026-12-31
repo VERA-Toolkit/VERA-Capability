@@ -31,15 +31,29 @@ func WithClock(clock func() time.Time) Option {
 	}
 }
 
+// WithSkillType enables the additive skill asset type (capability_type
+// "skill", source_kind "department", "skill:<name>" sub_key). It is a
+// feature flag and is disabled by default: when disabled every validation,
+// governance and authorization path behaves exactly like the tool-only
+// slice, and skill commands or skill references are rejected fail-closed.
+func WithSkillType(enabled bool) Option {
+	return func(s *Store) error {
+		s.skillTypeEnabled = enabled
+		return nil
+	}
+}
+
 // Store is the PostgreSQL implementation of Authority. Its pool is safe for
 // concurrent use. All writes are single transactions appending facts; the only
 // read-side method, Authorize, is one read-only SQL statement.
 type Store struct {
-	pool  *pgxpool.Pool
-	clock func() time.Time
+	pool             *pgxpool.Pool
+	clock            func() time.Time
+	skillTypeEnabled bool
 }
 
 var _ Authority = (*Store)(nil)
+var _ CapabilityAssetAuthorizer = (*Store)(nil)
 
 // Open connects to PostgreSQL, pings the server and verifies that the
 // capability schema is migrated to the version this binary expects. A missing

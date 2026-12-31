@@ -411,11 +411,12 @@ func TestCapabilityPGMigrationAndSchemaCheck(t *testing.T) {
 
 	first, err := capability.Migrate(ctx, db.dsn)
 	requireNoError(t, err, "first Migrate")
-	if first.PreviousVersion != 0 || first.Version != capability.SchemaVersion || len(first.Applied) != 2 {
+	if first.PreviousVersion != 0 || first.Version != capability.SchemaVersion || len(first.Applied) != 3 {
 		t.Fatalf("first MigrationResult = %+v", first)
 	}
 	if first.Applied[0].Version != 1 || first.Applied[0].Name != "capability_schema" ||
-		first.Applied[1].Version != 2 || first.Applied[1].Name != "builtin_review_f4_null" {
+		first.Applied[1].Version != 2 || first.Applied[1].Name != "builtin_review_f4_null" ||
+		first.Applied[2].Version != 3 || first.Applied[2].Name != "skill_capability_type" {
 		t.Fatalf("first applied migrations = %+v", first.Applied)
 	}
 	second, err := capability.Migrate(ctx, db.dsn)
