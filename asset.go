@@ -26,6 +26,80 @@ const (
 // SkillSubKey returns the exact sub_key for a skill name.
 func SkillSubKey(skillName string) string { return SkillSubKeyPrefix + skillName }
 
+// Additive MCP asset vocabulary. The existing tool and skill constants keep
+// their values and meaning; these constants extend the closed sets.
+const (
+	// CapabilityTypeMCP is the additive capability_type for MCP releases.
+	CapabilityTypeMCP = "mcp"
+	// SourceKindOperations is the source_kind for an operationally hosted MCP
+	// server release.
+	SourceKindOperations = "operations"
+	// SourceKindSupplier is the source_kind for a supplier-provided MCP server
+	// release.
+	SourceKindSupplier = "supplier"
+	// MCPSubKeyPrefix is prepended to an MCP tool name to form the exact
+	// sub_key ("mcp:<tool_name>"), mirroring SubKeyPrefix for tools.
+	MCPSubKeyPrefix = "mcp:"
+	// MaxMCPQualifiedToolNameBytes bounds the full model-visible qualified name
+	// "mcp:<server_id>:<tool_name>". It matches the existing bounded tool-name
+	// slot in the runtime, so a registration that would be truncated is
+	// refused instead of being truncated at use time.
+	MaxMCPQualifiedToolNameBytes = 64
+)
+
+// MCPSubKey returns the exact sub_key for an MCP tool name.
+func MCPSubKey(toolName string) string { return MCPSubKeyPrefix + toolName }
+
+// MCPCapabilityID returns the neutral capability identity for one MCP tool
+// row. The server id and tool name are each restricted to a character set
+// that excludes ':', so the identity is unambiguous and unique across servers
+// while preserving the existing (capability_type, capability_id, version) key.
+func MCPCapabilityID(serverID, toolName string) string { return serverID + ":" + toolName }
+
+// MCPQualifiedToolName returns the stable qualified tool name exposed to the
+// model for one MCP tool.
+func MCPQualifiedToolName(serverID, toolName string) string {
+	return MCPSubKeyPrefix + serverID + ":" + toolName
+}
+
+// ValidateMCPToolIdentity checks the bounded MCP identity grammar: each part
+// starts with an ASCII letter or digit, continues with ASCII letters, digits,
+// '_', '-' or '.', and the full qualified name is at most
+// MaxMCPQualifiedToolNameBytes bytes.
+func ValidateMCPToolIdentity(serverID, toolName string) error {
+	if !validMCPNamePart(serverID) {
+		return invalidInput("server_id must match [A-Za-z0-9][A-Za-z0-9_.-]*")
+	}
+	if !validMCPNamePart(toolName) {
+		return invalidInput("tool_name must match [A-Za-z0-9][A-Za-z0-9_.-]*")
+	}
+	if len(MCPQualifiedToolName(serverID, toolName)) > MaxMCPQualifiedToolNameBytes {
+		return invalidInput("qualified mcp tool name must be at most %d bytes", MaxMCPQualifiedToolNameBytes)
+	}
+	return nil
+}
+
+func validMCPNamePart(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter && !isDigit {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
 // LifecycleState is the closed asset lifecycle vocabulary: active or revoked.
 // Lifecycle is derived from the append-only facts (a release is active until a
 // revocation targets it) and has no other states or scheduled transitions.
@@ -47,10 +121,12 @@ const SkillSourceDepartment SkillSource = "department"
 
 // CapabilityRef is the neutral, type-tagged identity of one capability asset
 // release. Unlike contracts.CapabilityToolRef it is not bound to tools: Type
-// is the closed capability_type value ("tool" or "skill"), ID is the asset
-// name (the tool name for tools), Version is the opaque release version and
-// Digest is the opaque asset digest (the body digest for skills). A display
-// alias is never part of this identity.
+// is the closed capability_type value ("tool", "skill" or "mcp"), ID is the
+// asset name (the tool name for tools, the asset name for skills, and
+// "<server_id>:<tool_name>" for MCP tool rows), Version is the opaque release
+// version and Digest is the opaque asset digest (the body digest for skills,
+// the tool digest for MCP rows). A display alias is never part of this
+// identity.
 type CapabilityRef struct {
 	Type    string `json:"type"`
 	ID      string `json:"id"`
@@ -61,9 +137,9 @@ type CapabilityRef struct {
 // Validate checks the closed asset type and non-blank identity fields.
 func (r CapabilityRef) Validate() error {
 	switch r.Type {
-	case CapabilityTypeTool, CapabilityTypeSkill:
+	case CapabilityTypeTool, CapabilityTypeSkill, CapabilityTypeMCP:
 	default:
-		return invalidInput("ref.type must be %q or %q", CapabilityTypeTool, CapabilityTypeSkill)
+		return invalidInput("ref.type must be %q, %q or %q", CapabilityTypeTool, CapabilityTypeSkill, CapabilityTypeMCP)
 	}
 	fields := []struct {
 		name  string

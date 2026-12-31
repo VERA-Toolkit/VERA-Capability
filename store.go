@@ -43,6 +43,20 @@ func WithSkillType(enabled bool) Option {
 	}
 }
 
+// WithMCPType enables the additive MCP asset type (capability_type "mcp",
+// source_kind "operations" or "supplier", "mcp:<tool_name>" sub_key, per-tool
+// release rows derived from one server release, and server-version soft
+// revocation). It is a feature flag and is disabled by default: when disabled
+// every validation, governance and authorization path behaves exactly like the
+// tool/skill slice, and MCP commands or MCP references are rejected
+// fail-closed.
+func WithMCPType(enabled bool) Option {
+	return func(s *Store) error {
+		s.mcpTypeEnabled = enabled
+		return nil
+	}
+}
+
 // Store is the PostgreSQL implementation of Authority. Its pool is safe for
 // concurrent use. All writes are single transactions appending facts; the only
 // read-side method, Authorize, is one read-only SQL statement.
@@ -50,6 +64,7 @@ type Store struct {
 	pool             *pgxpool.Pool
 	clock            func() time.Time
 	skillTypeEnabled bool
+	mcpTypeEnabled   bool
 }
 
 var _ Authority = (*Store)(nil)

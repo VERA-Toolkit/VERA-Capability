@@ -6,7 +6,8 @@ read-side `Authorize` decision, all backed by its own PostgreSQL schema
 `capability`, migration ledger and migrator.
 
 **Status: CA-2 implementation slice incl. review-fix revisions (2026-12-16),
-plus additive skill asset type (2026-12-31).**
+plus additive skill asset type (2026-12-31), plus additive MCP asset type
+(2026-12-31).**
 It implements the authority
 module and PostgreSQL persistence described by the main-repository design
 proposal `docs/specs/capability-authority-first-slice.md` v2.1 (§2, §2.3, §2.4,
@@ -22,13 +23,24 @@ default: `WithSkillType(true)` enables it, and while it is disabled every
 validation, governance and authorization path behaves exactly like the
 tool-only slice.
 
+Migration 0004 extends the same tables to the additive `capability_type =
+'mcp'` (paired `source_kind IN ('operations','supplier')`). One registered MCP
+server release expands atomically into one immutable per-tool release row per
+declared tool, all sharing the server `release_digest`; grants carry the
+`mcp:<tool_name>` sub_key and authorize the exact
+`(server_id, version, tool_name)` triple; server-version soft revocation
+appends one revocation per tool row in the same transaction. The MCP path is a
+feature flag, disabled by default: `WithMCPType(true)` enables it, and while it
+is disabled every validation, governance and authorization path behaves like
+the tool/skill slice and rejects MCP commands or references fail-closed.
+
 This repository deliberately does **not** contain or change:
 
 - the agent-side static builtin adapter (`internal/capabilitybuiltin`), runtime
   wiring/mode switch/direct-route guard (CA-3), or any code from `vera-agent` /
   `vera-router`;
-- an HTTP or CLI governance surface, audit/journal projection, MCP multi-tool
-  Release tables, a parallel skill registry/table set, grant conditions/expiry
+- an HTTP or CLI governance surface, audit/journal projection, a separate MCP
+  registry/table set, a parallel skill registry/table set, grant conditions/expiry
   or tool execution.
 
 CA-3 is expected to consume only `contracts.CapabilityAuthorizer` from this
@@ -67,14 +79,16 @@ or maintenance entry point, never to runtime/model callers.
 | `asset.go` | Neutral asset contracts: `CapabilityRef`, `CapabilityAsset`, `SkillAsset`, `CapabilityDecision`, `CapabilityAssetAuthorizer`, skill constants |
 | `errors.go` | Sentinel errors and `AlreadyRevokedError` |
 | `validate.go` | Command/Authorize input validation, canonical role/time helpers |
-| `store.go` | `Open`, `WithClock`, `WithSkillType`, `Close`, `CheckSchema` (ledger + fact-table + exact migration-name startup check) |
+| `store.go` | `Open`, `WithClock`, `WithSkillType`, `WithMCPType`, `Close`, `CheckSchema` (ledger + fact-table + exact migration-name startup check) |
 | `governance.go` | `RegisterRelease`, `RecordReview`, `Grant`, `RevokeRelease`, `RevokeGrant` |
+| `mcp.go` | `RegisterMCPServerRelease`, `RevokeMCPServerVersion`, `ListMCPReleases` (per-tool expansion, server-version revocation, read-only listing) |
 | `authorize.go` | Single-statement `Authorize`, `AuthorizeCapability` and the fixed decision order |
 | `rows.go` | SQL statements and row scanning |
 | `migrate.go` | Embedded migration list, `Migrator.Up`, `Migrate`, `GrantAppRole` |
 | `migrations/0001_capability_schema.sql` | First-slice `capability` schema, constraints and triggers |
 | `migrations/0002_builtin_review_f4_null.sql` | DB CHECK: F4-only metadata columns are NULL for builtin reviews |
 | `migrations/0003_skill_capability_type.sql` | Additive skill type: closed type/source pairing, sub_key shape and grant guard trigger |
+| `migrations/0004_mcp_capability_type.sql` | Additive MCP type: closed type/source pairing, server-scoped capability id, MCP snapshot-bound reviews and `mcp:` sub_key shape |
 | `*_test.go` | Database-free checks and real-PostgreSQL tests (per-test temporary databases) |
 
 ## Quick start
@@ -91,7 +105,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-51). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+61). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -413,19 +427,24 @@ agent/exec/signal tables and never shares `agent.schema_migrations`.
 | Table | Purpose / notable keys and constraints |
 |---|---|
 | `capability.schema_migrations` | `version` PK, `name`, `applied_at`; module-owned ledger (initial bootstrap creates it) |
-| `capability.releases` | `release_id` PK; `capability_type IN ('tool','skill')` paired with `source_kind` (`tool`+`builtin`, `skill`+`department`); `capability_id = tool_name` (asset name); non-blank fields; alias 1..64 bytes or NULL; registrar role recorded; `UNIQUE (server_id, version, tool_name)` and `UNIQUE (capability_type, capability_id, version)`; lookup index on the full ref |
-| `capability.reviews` | `review_seq` identity PK; `review_id` UNIQUE; FK `release_id`; self-FK `supersedes_review_id`; both digests; all F4 nullable columns present (NULL for builtin, enforced by migration 0002 CHECK `reviews_builtin_f4_null`; the Go validator still requires them NULL for every review on file); `source_kind IN ('builtin','department')`; reviewer role recorded; verdict CHECK; non-blank rule/evidence; `supersedes <> review_id`; index `(release_id, review_seq DESC)` |
-| `capability.grants` | `grant_id` PK; subject kind CHECK; exact non-wildcard subject/scope; `sub_key` shape `('tool:' || tool_name)` or `('skill:' || tool_name)` with the `grants_guard_insert` trigger pinning the prefix to the referenced release's `capability_type`; FK `(server_id, version, tool_name)` → releases; grantor/roles recorded; self-grant CHECKs; lookup indexes |
+| `capability.releases` | `release_id` PK; `capability_type IN ('tool','skill','mcp')` paired with `source_kind` (`tool`+`builtin`, `skill`+`department`, `mcp`+`operations`/`supplier`); `capability_id = tool_name` for tool/skill and `server_id || ':' || tool_name` for mcp; non-blank fields; alias 1..64 bytes or NULL; registrar role recorded; `UNIQUE (server_id, version, tool_name)` and `UNIQUE (capability_type, capability_id, version)`; lookup index on the full ref |
+| `capability.reviews` | `review_seq` identity PK; `review_id` UNIQUE; FK `release_id`; self-FK `supersedes_review_id`; both digests; all F4 nullable columns present (NULL for builtin, enforced by migration 0002 CHECK `reviews_builtin_f4_null`; the Go validator keeps them NULL for tool/skill reviews and permits them for MCP reviews, where migration 0004 CHECK `reviews_mcp_snapshot_bound` requires a non-blank `asset_snapshot_ref`); `source_kind IN ('builtin','department','operations','supplier')`; reviewer role recorded; verdict CHECK; non-blank rule/evidence; `supersedes <> review_id`; index `(release_id, review_seq DESC)` |
+| `capability.grants` | `grant_id` PK; subject kind CHECK; exact non-wildcard subject/scope; `sub_key` shape `('tool:' || tool_name)`, `('skill:' || tool_name)` or `('mcp:' || tool_name)` with the `grants_guard_insert` trigger pinning the prefix to the referenced release's `capability_type`; FK `(server_id, version, tool_name)` → releases; grantor/roles recorded; self-grant CHECKs; lookup indexes |
 | `capability.revocations` | `revocation_id` PK; target kind `release`/`grant`; non-blank target; revoker role recorded; reason non-blank and ≤ 1024 bytes; `UNIQUE (target_kind, target_id)` |
 
 Migrations are embedded (`migrations/*.sql`), versioned independently as
-`SchemaVersion = 3` (`0001_capability_schema`, `0002_builtin_review_f4_null`,
-`0003_skill_capability_type`). Migration 0003 is additive: it only relaxes the
-closed `capability_type`/`source_kind` checks to admit the paired
-`(skill, department)` rows, relaxes the grant `sub_key` CHECK to the two typed
-prefixes, and adds the `grants_guard_insert` trigger; existing tool rows and
-their constraints remain valid unchanged, and an older binary fails closed on
-a v3 ledger with `ErrSchemaVersionMismatch`.
+`SchemaVersion = 4` (`0001_capability_schema`, `0002_builtin_review_f4_null`,
+`0003_skill_capability_type`, `0004_mcp_capability_type`). Migration 0003 is
+additive: it only relaxes the closed `capability_type`/`source_kind` checks to
+admit the paired `(skill, department)` rows, relaxes the grant `sub_key` CHECK
+to the two typed prefixes, and adds the `grants_guard_insert` trigger.
+Migration 0004 is additive in the same way: it admits the paired
+`(mcp, operations|supplier)` rows, widens the capability id shape for MCP rows
+to `server_id || ':' || tool_name`, widens the review source-kind set, adds
+the `reviews_mcp_snapshot_bound` CHECK and widens the grant `sub_key` shape to
+include `mcp:<tool_name>`. Existing tool/skill rows and their constraints
+remain valid unchanged, and an older binary fails closed on a newer ledger
+with `ErrSchemaVersionMismatch`.
 `Migrate(ctx, dsn)` / `NewMigrator(dsn).Up(ctx)`:
 
 - take a session advisory lock so concurrent migrators serialize;
@@ -538,8 +557,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 51
-`--- PASS:` lines (29 top-level tests + 22 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 61
+`--- PASS:` lines (39 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
@@ -589,6 +608,10 @@ Tests in this repository:
 | `TestCapabilityPGMigrationSerializes` | concurrent Migrate serializes to one application of every embedded migration and one ledger row per migration; embedded migrations ordered/current |
 | `TestCapabilityPGAppRolePrivileges` | `GrantAppRole` rejects non-superuser schema owner, non-superuser table owner, a member inheriting column-level UPDATE, a direct DELETE grant, direct sequence USAGE/SELECT/UPDATE (zero partial provisioning and unchanged probe state), a member inheriting sequence USAGE, and a BYPASSRLS role; catalog privilege checks (including no sequence privileges for the clean app role); app-role Open + full lifecycle + revocation; app-role UPDATE/DELETE/TRUNCATE/DDL/ledger writes and `setval`/`nextval` rejected with 42501 and zero fact/sequence change; owner trigger rejection while triggers are enabled |
 | `TestPublicValidationWithoutDatabase` | blank DSN validation, sub_key helper and first-slice constants |
+| `TestCapabilityPGMCPRegisterExpandsPerToolReleases` | one MCP server release expands atomically into sorted per-tool release rows sharing the snapshot digest; identical replay returns original rows without new facts; changed field/natural-key conflicts; over-long qualified name refused without rows; supplier source kind accepted; raw SQL rejects unpaired source kind, wrong capability id shape, wrong grant sub_key and snapshot-less MCP review |
+| `TestCapabilityPGMCPReviewGrantAuthorizeExactTool` | MCP review persists F4 fields and requires `asset_snapshot_ref`; replay idempotent; self-review refused; grant uses exact `(server_id, version, tool_name)` + `mcp:` sub_key; ungranted tool is `grant_missing`, wrong digest `release_unknown`, wrong sub_key refused; neutral `AuthorizeCapability` port authorizes the same tool; new version does not inherit grants; `ListMCPReleases` returns active rows |
+| `TestCapabilityPGMCPRevokeVersionBlocksAllTools` | `RevokeMCPServerVersion` appends one release revocation per tool in one transaction, blocks both tools (`release_revoked` on both ports), derives revoked lifecycle in `ListMCPReleases`, is idempotent on replay, conflicts on changed reason, returns `*AlreadyRevokedError` for another id, refuses non-MCP or unknown versions, and facts survive a fresh store after restart |
+| `TestCapabilityPGMCPFlagOffParity` | a default flag-off store rejects MCP register/authorize/neutral-authorize/list/revoke/grant/review as input invalid while the legacy tool register-review-grant-authorize flow still succeeds unchanged |
 
 Last recorded run (2026-12-16, Windows host, Go 1.27.5 toolchain for the
 `go 1.27.4` module, PostgreSQL 16.16):
@@ -745,7 +768,7 @@ None of the items below is claimed as frozen owner/ADR text.
    - The skill type is gated by `WithSkillType(bool)`, default `false`. The
      flag lives on the `Store`; schema migration 0003 is applied
      unconditionally and is additive, so a flag-off binary still uses the same
-     tool-only behavior on a v3 schema.
+     tool-only behavior on the same schema.
    - `source_kind` admits only `department` for skills (core scope: internally
      authored department skills). External sources and their injection gates
      are deferred to a later additive change.
@@ -795,6 +818,71 @@ None of the items below is claimed as frozen owner/ADR text.
      operation (drop the `grants_guard_insert` trigger and restore the
      stricter pre-0003 CHECK constraints after removing skill rows); no
      script for it is shipped.
+
+9. **Additive MCP asset type (2026-12-31, not claimed as frozen spec).**
+   - The MCP type is gated by `WithMCPType(bool)`, default `false`; migration
+     0004 is applied unconditionally and is additive. Rollback is the feature
+     flag (a flag-off binary refuses every MCP command/reference fail-closed)
+     and/or reverting the commit; facts stay append-only and are never deleted.
+   - One server release is expanded into per-tool release rows in the same
+     table (no separate server/tool registry tables). `ReleaseID` is the
+     server release identity and each row derives `<ReleaseID>:<tool_name>`.
+   - `source_kind` admits only `operations` and `supplier` for MCP; external
+     supply-chain onboarding and review workflows are out of scope for this
+     module.
+   - MCP reviews bind the reviewed snapshot through `asset_snapshot_ref`
+     (Go validator + migration-0004 CHECK); the other F4 evidence columns are
+     optional non-blank metadata. MCP tool annotations and idempotency
+     semantics are consumed elsewhere; this module stores declarations only.
+   - `RevokeMCPServerVersion` appends one per-tool release revocation fact;
+     it is not a separate revocation target kind, so the existing
+     `authorizeSQL` release-revocation join blocks every tool of the version
+     without special cases.
+
+## Additive MCP asset type (feature-flagged)
+
+The same authority accepts `capability_type = 'mcp'` behind the default-off
+feature flag `WithMCPType(true)`:
+
+- **Flag off (default).** `RegisterMCPServerRelease`, `RevokeMCPServerVersion`
+  and `ListMCPReleases` fail with `ErrInvalidInput`; `Authorize` and
+  `AuthorizeCapability` treat MCP references or `mcp:` sub_keys as input
+  invalid (deterministic denial with a nil error); `Grant`/`RecordReview` on a
+  stored MCP release are refused by the type gate even on replay. Tool and
+  skill behavior is unchanged.
+- **Flag on.** `RegisterMCPServerRelease(ctx, actor, cmd)` expands one server
+  release into one immutable per-tool release row per declared tool in a
+  single transaction. Each row uses `capability_id = server_id || ':' ||
+  tool_name`, `tool_digest` = the tool digest, shared `release_digest` = the
+  reviewed server snapshot digest, `source_kind` = `operations` or `supplier`,
+  and derived `release_id = <server release_id>:<tool_name>`. The response
+  `MCPServerRelease` carries the shared header and every row ordered by tool
+  name. Identical replay returns the original rows; a differing field, partial
+  fact set or natural-key collision is `ErrConflict` with zero new rows.
+- **Bounded identity.** `server_id` and `tool_name` must each match
+  `^[A-Za-z0-9][A-Za-z0-9_.-]*$` and the full qualified name
+  `mcp:<server_id>:<tool_name>` must be at most 64 bytes; otherwise the
+  registration is refused with `ErrInvalidInput` (never truncated).
+  `MCPCapabilityID`, `MCPQualifiedToolName` and `MCPSubKey` expose the same
+  derivations.
+- **Reviews.** MCP reviews may populate the F4 evidence columns
+  (`asset_digest`, `asset_snapshot_ref`, `supplier_ref`, `transport_kind`,
+  `credential_ref`, `conditions`) and must provide a non-blank
+  `asset_snapshot_ref` (enforced in Go and by the migration-0004 CHECK). Tool
+  and skill reviews keep the NULL-only F4 rule.
+- **Grants and authorization.** Grants use the unchanged exact
+  `(server_id, version, tool_name)` triple plus `sub_key = mcp:<tool_name>`;
+  `Authorize` routes by the sub_key prefix (`tool:` vs `mcp:`) and
+  `AuthorizeCapability` accepts `CapabilityRef{Type: "mcp", ID:
+  "<server_id>:<tool_name>", ...}`. Every decision still reads current
+  committed facts in one statement; new versions do not inherit grants.
+- **Server-version revocation.** `RevokeMCPServerVersion(ctx, actor, cmd)`
+  appends one release revocation per tool row of `(server_id, version)` in a
+  single transaction (derived ids `<revocation_id>:<tool_name>`, ordered by
+  tool name) and refuses non-MCP releases or unknown versions. Replay is
+  idempotent; a different revocation id returns `*AlreadyRevokedError` and no
+  partial revocation is committed. `ListMCPReleases` returns every per-tool
+  row with the lifecycle derived from the append-only revocation facts.
 
 ## License
 

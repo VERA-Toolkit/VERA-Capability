@@ -2,6 +2,58 @@
 
 All notable changes to `VERA-Capability` are recorded here.
 
+## [Unreleased] — 2026-12-31 — Additive MCP asset type
+
+- **Migration 0004 (`mcp_capability_type`).** Additive schema extension of the
+  same tables: `capability_type IN ('tool','skill','mcp')` paired with
+  `source_kind` (`tool`+`builtin`, `skill`+`department`, `mcp`+`operations` or
+  `supplier`); MCP rows use `capability_id = server_id || ':' || tool_name`;
+  reviews `source_kind IN ('builtin','department','operations','supplier')`
+  plus the `reviews_mcp_snapshot_bound` CHECK requiring a non-blank
+  `asset_snapshot_ref` for MCP reviews; grant `sub_key` shape gains
+  `mcp:<tool_name>` (the existing `grants_guard_insert` trigger already pins
+  `release_type || ':' || tool_name`). Existing tool and skill rows and
+  constraints stay valid; `SchemaVersion` is now 4.
+- **Default-off feature flag `WithMCPType(bool)`.** Flag off keeps the exact
+  tool/skill validation, governance and authorization behavior and rejects
+  MCP commands or references fail-closed (`ErrInvalidInput` for commands and
+  `capability_input_invalid` decisions for the read-side ports).
+- **Server release expansion.** `RegisterMCPServerRelease(ctx, actor, cmd)`
+  appends one immutable per-tool release row per declared tool in a single
+  transaction, sharing the server `release_digest` and metadata, with derived
+  `release_id = <server release_id>:<tool_name>`, `capability_id = server_id ||
+  ':' || tool_name`, and bounded qualified identity
+  `mcp:<server_id>:<tool_name>` (parts match
+  `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, full name ≤ 64 bytes). Identical replay
+  returns the original rows; differing fields, partial fact sets and natural
+  key collisions are `ErrConflict` with zero new rows. The single-release
+  `RegisterRelease` path still refuses `type:mcp` and points at this command.
+- **Authorization.** Grants keep the exact `(server_id, version, tool_name)`
+  triple with `sub_key = mcp:<tool_name>`; `Authorize` routes by sub_key
+  prefix (`tool:` vs `mcp:`) with the same single-statement decision order,
+  and `AuthorizeCapability` accepts `CapabilityRef{Type: "mcp", ID:
+  "<server_id>:<tool_name>", ...}` behind the flag. New versions never inherit
+  grants.
+- **Reviews.** `RecordReview` allows the F4 evidence columns for MCP releases
+  (requiring a non-blank `asset_snapshot_ref`), while tool and skill reviews
+  keep the NULL-only F4 rule and the existing error sentinel.
+- **Server-version soft revocation.** `RevokeMCPServerVersion(ctx, actor,
+  cmd)` appends one release revocation per tool row of `(server_id, version)`
+  in a single transaction (derived ids `<revocation_id>:<tool_name>`, ordered
+  by tool name), refuses non-MCP releases or unknown versions, is idempotent
+  on identical replay, and returns `*AlreadyRevokedError` for another
+  revocation id; no partial revocation is committed.
+- **Read-only listing.** `ListMCPReleases(ctx)` returns every MCP per-tool
+  release with the lifecycle derived from the append-only revocation facts,
+  flag-gated like the other MCP paths.
+- **Tests.** New unit and real-PostgreSQL tests cover flag-off parity,
+  per-tool expansion, shared snapshot digest, replay/conflict, bounded names,
+  F4 review binding, exact-tool authorization (tool and neutral ports), grant
+  non-inheritance, server-version revocation/all-tool blocking, idempotent
+  replay, already-revoked handling, restart persistence, derived listing and
+  raw SQL constraints (type/source pairing, capability id shape, grant sub_key
+  trigger and snapshot-bound reviews). Acceptance `--- PASS:` count is now 61.
+
 ## [Unreleased] — 2026-12-31 — Additive skill asset type
 
 - **Migration 0003 (`skill_capability_type`).** Additive schema extension to

@@ -210,3 +210,52 @@ type Revocation struct {
 	Reason       string                 `json:"reason"`
 	RevokedAt    time.Time              `json:"revoked_at"`
 }
+
+// MCPToolSpec is one tool entry expanded from an MCP server release. The
+// server release own identity (server id, version, snapshot digest and
+// transport/source metadata) is shared by every tool row it expands into.
+type MCPToolSpec struct {
+	ToolName   string `json:"tool_name"`
+	ToolDigest string `json:"tool_digest"`
+}
+
+// RegisterMCPServerReleaseCommand registers one MCP server release and expands
+// it atomically into one immutable release row per declared tool. ReleaseID is
+// the server release identity; each tool row derives its own release id as
+// "<ReleaseID>:<tool_name>" and shares ReleaseDigest (the reviewed snapshot
+// digest) and the source kind metadata.
+type RegisterMCPServerReleaseCommand struct {
+	ReleaseID     contracts.ReleaseID `json:"release_id"`
+	ServerID      string              `json:"server_id"`
+	Version       string              `json:"version"`
+	ReleaseDigest string              `json:"release_digest"`
+	SourceKind    string              `json:"source_kind"`
+	Owner         string              `json:"owner"`
+	DisplayAlias  string              `json:"display_alias,omitempty"`
+	Tools         []MCPToolSpec       `json:"tools"`
+}
+
+// MCPServerRelease is the receipt of one registered MCP server release: the
+// shared server identity plus every per-tool release row created in the same
+// transaction, ordered by tool name.
+type MCPServerRelease struct {
+	ReleaseID     contracts.ReleaseID `json:"release_id"`
+	ServerID      string              `json:"server_id"`
+	Version       string              `json:"version"`
+	ReleaseDigest string              `json:"release_digest"`
+	SourceKind    string              `json:"source_kind"`
+	Owner         string              `json:"owner"`
+	DisplayAlias  string              `json:"display_alias,omitempty"`
+	Releases      []Release           `json:"releases"`
+}
+
+// RevokeMCPServerVersionCommand soft-revokes every tool release row of one MCP
+// server version in a single transaction. RevocationID is the server-version
+// revocation identity; each per-tool revocation derives its id as
+// "<RevocationID>:<tool_name>".
+type RevokeMCPServerVersionCommand struct {
+	RevocationID contracts.RevocationID `json:"revocation_id"`
+	ServerID     string                 `json:"server_id"`
+	Version      string                 `json:"version"`
+	Reason       string                 `json:"reason"`
+}
