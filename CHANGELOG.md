@@ -48,6 +48,12 @@ All notable changes to `VERA-Capability` are recorded here.
   first restart; a soft revocation is durable and a fresh instance refuses the
   release with `release_revoked` while `ListSkillReleases` reports the revoked
   lifecycle. Acceptance `--- PASS:` count is now 50.
+- **Skill authorization refusal arms test.**
+  `TestCapabilityPGSkillAuthorizationRefusals` covers the real-authority
+  refusals for skills: `release_unknown`, `grant_missing` (no grant, wrong
+  scope, wrong subject), no grant inheritance by a new version,
+  `review_rejected` and the self-review role gate. Acceptance `--- PASS:` count
+  is now 51.
 
 ## [Unreleased] — 2026-12-16 — CA-2 std re-review R1/R2
 

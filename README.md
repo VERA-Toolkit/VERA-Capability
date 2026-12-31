@@ -91,7 +91,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-50). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+51). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -538,8 +538,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 50
-`--- PASS:` lines (28 top-level tests + 22 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 51
+`--- PASS:` lines (29 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
@@ -778,6 +778,12 @@ None of the items below is claimed as frozen owner/ADR text.
      soft revocation is durable across a second restart (fresh instance refuses
      with `release_revoked`; `ListSkillReleases` reports the revoked
      lifecycle).
+   - **Authorization refusal arms.** `TestCapabilityPGSkillAuthorizationRefusals`
+     pins the skill refusals on the real authority: unknown release
+     (`release_unknown`), reviewed release without a grant (`grant_missing`),
+     wrong scope or subject (`grant_missing`), a new version without its own
+     grant (no inheritance), a rejected review (`review_rejected`) and the
+     self-review role gate.
    - **Rollback.** Migration 0003 ships no down migration and `Open` never
      reverses an applied migration. Rolling back the skill capability is the
      feature flag: deploy a binary without `WithSkillType(true)` (or revert
