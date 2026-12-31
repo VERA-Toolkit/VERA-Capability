@@ -69,37 +69,79 @@ func mcpReceiptFromReleases(cmd RegisterMCPServerReleaseCommand, releases []Rele
 	}
 }
 
-// readMCPServerReleases settles an all-existing server release into its
-// receipt. It returns found=false only when none of the derived release ids
-// exist; a partial or mismatching set is a conflict because the registration
-// transaction is all-or-nothing.
-func readMCPServerReleases(ctx context.Context, q rowQuerier, actor TrustedActor, roles []string,
+// settleMCPServerRelease checks the stored facts for one (server_id, version)
+// and for the derived release-id prefix of cmd.ReleaseID. Once any row exists
+// for that server version or that prefix, the only accepted outcome is an
+// exact, fully matching replay of the whole declared tool set; a partial,
+// disjoint or differing fact set is a conflict because a server release is
+// expanded all-or-nothing and shares one snapshot digest.
+func settleMCPServerRelease(ctx context.Context, q releaseLister, actor TrustedActor, roles []string,
 	cmd RegisterMCPServerReleaseCommand, tools []MCPToolSpec) (MCPServerRelease, bool, error) {
-	releases := make([]Release, 0, len(tools))
-	existingCount := 0
-	for _, tool := range tools {
-		rel, found, err := queryRelease(ctx, q, selectReleaseByIDSQL,
-			string(mcpToolReleaseID(cmd.ReleaseID, tool.ToolName)))
+	existing, err := queryReleasesByServerVersion(ctx, q, cmd.ServerID, cmd.Version)
+	if err != nil {
+		return MCPServerRelease{}, false, err
+	}
+	if len(existing) > 0 {
+		receipt, ok, err := matchMCPServerReleaseRows(existing, actor, roles, cmd, tools)
 		if err != nil {
 			return MCPServerRelease{}, false, err
 		}
-		if found {
-			existingCount++
-			if !mcpToolReleaseMatches(rel, actor, roles, cmd, tool) {
-				return MCPServerRelease{}, false, conflict(
-					"release %q already exists with different request fields", rel.ReleaseID)
-			}
-			releases = append(releases, rel)
+		if !ok {
+			return MCPServerRelease{}, false, conflict(
+				"server version (%q, %q) is already registered with a different tool set or fields",
+				cmd.ServerID, cmd.Version)
 		}
+		return receipt, true, nil
 	}
-	if existingCount == 0 {
+	prefixRows, err := queryReleasesByIDPrefix(ctx, q, string(cmd.ReleaseID)+":")
+	if err != nil {
+		return MCPServerRelease{}, false, err
+	}
+	if len(prefixRows) > 0 {
+		return MCPServerRelease{}, false, conflict(
+			"release id prefix %q is already used by another release", string(cmd.ReleaseID)+":")
+	}
+	return MCPServerRelease{}, false, nil
+}
+
+func matchMCPServerReleaseRows(existing []Release, actor TrustedActor, roles []string,
+	cmd RegisterMCPServerReleaseCommand, tools []MCPToolSpec) (MCPServerRelease, bool, error) {
+	if len(existing) != len(tools) {
 		return MCPServerRelease{}, false, nil
 	}
-	if existingCount != len(tools) {
-		return MCPServerRelease{}, false, conflict(
-			"release %q is only partially registered; refusing to mix fact sets", cmd.ReleaseID)
+	byTool := make(map[string]Release, len(existing))
+	for _, rel := range existing {
+		byTool[rel.Manifest.Ref.ToolName] = rel
+	}
+	releases := make([]Release, 0, len(tools))
+	for _, tool := range tools {
+		rel, found := byTool[tool.ToolName]
+		if !found || !mcpToolReleaseMatches(rel, actor, roles, cmd, tool) {
+			return MCPServerRelease{}, false, nil
+		}
+		releases = append(releases, rel)
+	}
+	if len(releases) != len(existing) {
+		return MCPServerRelease{}, false, nil
 	}
 	return mcpReceiptFromReleases(cmd, releases), true, nil
+}
+
+// lockMCPReleaseRegistration serializes MCP server release registrations on
+// both the server-release id and the (server_id, version) natural scope, so
+// two concurrent requests cannot commit disjoint tool subsets of the same
+// release or server version without colliding.
+func lockMCPReleaseRegistration(ctx context.Context, tx pgx.Tx, serverID, version string,
+	releaseID contracts.ReleaseID) error {
+	const byID = `SELECT pg_advisory_xact_lock(hashtextextended('capability.mcp-release-id:' || $1, 0))`
+	if _, err := tx.Exec(ctx, byID, string(releaseID)); err != nil {
+		return fmt.Errorf("capability: lock mcp release id: %w", err)
+	}
+	const byScope = `SELECT pg_advisory_xact_lock(hashtextextended('capability.mcp-release:' || $1 || ':' || $2, 0))`
+	if _, err := tx.Exec(ctx, byScope, serverID, version); err != nil {
+		return fmt.Errorf("capability: lock mcp release scope: %w", err)
+	}
+	return nil
 }
 
 // RegisterMCPServerRelease appends one immutable MCP server release expanded
@@ -120,7 +162,10 @@ func (s *Store) RegisterMCPServerRelease(ctx context.Context, actor TrustedActor
 	now := s.now()
 	var out MCPServerRelease
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		settled, found, err := readMCPServerReleases(ctx, tx, actor, roles, cmd, tools)
+		if err := lockMCPReleaseRegistration(ctx, tx, cmd.ServerID, cmd.Version, cmd.ReleaseID); err != nil {
+			return err
+		}
+		settled, found, err := settleMCPServerRelease(ctx, tx, actor, roles, cmd, tools)
 		if err != nil {
 			return err
 		}
@@ -164,7 +209,7 @@ func (s *Store) RegisterMCPServerRelease(ctx context.Context, actor TrustedActor
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
-			settled, found, readErr := readMCPServerReleases(ctx, s.pool, actor, roles, cmd, tools)
+			settled, found, readErr := settleMCPServerRelease(ctx, s.pool, actor, roles, cmd, tools)
 			if readErr != nil {
 				return MCPServerRelease{}, readErr
 			}
@@ -188,6 +233,29 @@ const selectReleasesByServerVersionSQL = `SELECT ` + releaseColumns + ` FROM cap
 
 func queryReleasesByServerVersion(ctx context.Context, q releaseLister, serverID, version string) ([]Release, error) {
 	rows, err := q.Query(ctx, selectReleasesByServerVersionSQL, serverID, version)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Release
+	for rows.Next() {
+		rel, err := scanRelease(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rel)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+const selectReleasesByIDPrefixSQL = `SELECT ` + releaseColumns + ` FROM capability.releases
+	WHERE left(release_id, length($1)) = $1 ORDER BY release_id`
+
+func queryReleasesByIDPrefix(ctx context.Context, q releaseLister, prefix string) ([]Release, error) {
+	rows, err := q.Query(ctx, selectReleasesByIDPrefixSQL, prefix)
 	if err != nil {
 		return nil, err
 	}

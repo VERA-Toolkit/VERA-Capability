@@ -46,13 +46,20 @@ All notable changes to `VERA-Capability` are recorded here.
 - **Read-only listing.** `ListMCPReleases(ctx)` returns every MCP per-tool
   release with the lifecycle derived from the append-only revocation facts,
   flag-gated like the other MCP paths.
+- **Registration consistency.** Registration locks both the server-release id
+  and the `(server_id, version)` natural scope in the transaction and rejects
+  any pre-existing partial, disjoint or differing fact set for that server
+  version or derived release-id prefix as `ErrConflict` (an exact full-overlap
+  replay remains idempotent). This closes a conflict gap where a disjoint tool
+  subset could have been registered under the same release id or server
+  version with a different snapshot digest.
 - **Tests.** New unit and real-PostgreSQL tests cover flag-off parity,
   per-tool expansion, shared snapshot digest, replay/conflict, bounded names,
   F4 review binding, exact-tool authorization (tool and neutral ports), grant
   non-inheritance, server-version revocation/all-tool blocking, idempotent
   replay, already-revoked handling, restart persistence, derived listing and
   raw SQL constraints (type/source pairing, capability id shape, grant sub_key
-  trigger and snapshot-bound reviews). Acceptance `--- PASS:` count is now 61.
+  trigger and snapshot-bound reviews). Acceptance `--- PASS:` count is now 62.
 
 ## [Unreleased] — 2026-12-31 — Additive skill asset type
 
