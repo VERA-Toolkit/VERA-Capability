@@ -183,7 +183,7 @@ func validateReviewCommand(cmd RecordReviewCommand) error {
 	}
 	for _, field := range f4 {
 		if field.value != nil {
-			return fmt.Errorf("%w: %s must be NULL for a builtin review", ErrF4NotApplicable, field.name)
+			return fmt.Errorf("%w: %s must be NULL for this review source", ErrF4NotApplicable, field.name)
 		}
 	}
 	return nil

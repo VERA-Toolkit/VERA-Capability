@@ -43,8 +43,9 @@ var (
 	// earlier review of the same release.
 	ErrSupersedesInvalid = errors.New("capability: supersedes_review_id must name a review of the same release")
 	// ErrF4NotApplicable marks an attempt to populate an F4 review metadata field
-	// for a builtin-source review. Builtin reviews store those columns as NULL.
-	ErrF4NotApplicable = errors.New("capability: F4 review field is not applicable to builtin reviews")
+	// for a review source that does not carry F4 metadata. Those reviews store
+	// the F4 columns as NULL.
+	ErrF4NotApplicable = errors.New("capability: F4 review field is not applicable to this review source")
 	// ErrSchemaMissing marks a missing capability schema or migration ledger.
 	ErrSchemaMissing = errors.New("capability: schema is missing or not migrated")
 	// ErrSchemaVersionMismatch marks a schema whose ledger version is not the
