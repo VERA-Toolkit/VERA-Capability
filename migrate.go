@@ -19,7 +19,7 @@ import (
 // SchemaVersion is the capability schema migration version this binary
 // expects in capability.schema_migrations. It is versioned independently of
 // agent.schema_migrations.
-const SchemaVersion int64 = 2
+const SchemaVersion int64 = 3
 
 const migrationLockNamespace = "vera-capability/schema-migrations"
 

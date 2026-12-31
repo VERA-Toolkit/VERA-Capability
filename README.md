@@ -5,7 +5,8 @@ Releases, append-only ReviewRecords, Grants and Revocations, plus the single
 read-side `Authorize` decision, all backed by its own PostgreSQL schema
 `capability`, migration ledger and migrator.
 
-**Status: CA-2 implementation slice incl. review-fix revisions (2026-12-16).**
+**Status: CA-2 implementation slice incl. review-fix revisions (2026-12-16),
+plus additive skill asset type (2026-12-31).**
 It implements the authority
 module and PostgreSQL persistence described by the main-repository design
 proposal `docs/specs/capability-authority-first-slice.md` v2.1 (§2, §2.3, §2.4,
@@ -13,13 +14,22 @@ proposal `docs/specs/capability-authority-first-slice.md` v2.1 (§2, §2.3, §2.
 specification; the deviations, implementation choices and pending errata are
 listed below and are not claimed as frozen.
 
+Migration 0003 extends the same tables and the same authority to the additive
+`capability_type = 'skill'` (paired `source_kind = 'department'`) and adds
+neutral asset ports (`CapabilityRef`, `CapabilityAsset`, `SkillAsset`,
+`CapabilityAssetAuthorizer`). The skill path is a feature flag, disabled by
+default: `WithSkillType(true)` enables it, and while it is disabled every
+validation, governance and authorization path behaves exactly like the
+tool-only slice.
+
 This repository deliberately does **not** contain or change:
 
 - the agent-side static builtin adapter (`internal/capabilitybuiltin`), runtime
   wiring/mode switch/direct-route guard (CA-3), or any code from `vera-agent` /
   `vera-router`;
-- an HTTP or CLI governance surface, audit/journal projection, MCP/Skill
-  multi-tool Release tables, grant conditions/expiry or tool execution.
+- an HTTP or CLI governance surface, audit/journal projection, MCP multi-tool
+  Release tables, a parallel skill registry/table set, grant conditions/expiry
+  or tool execution.
 
 CA-3 is expected to consume only `contracts.CapabilityAuthorizer` from this
 module; `Authority` (the governance write surface) belongs to a composition root
@@ -54,15 +64,17 @@ or maintenance entry point, never to runtime/model callers.
 | Path | Contents |
 |---|---|
 | `authority.go` | `Authority` interface, commands, records, constants, role names |
+| `asset.go` | Neutral asset contracts: `CapabilityRef`, `CapabilityAsset`, `SkillAsset`, `CapabilityDecision`, `CapabilityAssetAuthorizer`, skill constants |
 | `errors.go` | Sentinel errors and `AlreadyRevokedError` |
 | `validate.go` | Command/Authorize input validation, canonical role/time helpers |
-| `store.go` | `Open`, `WithClock`, `Close`, `CheckSchema` (ledger + fact-table + exact migration-name startup check) |
+| `store.go` | `Open`, `WithClock`, `WithSkillType`, `Close`, `CheckSchema` (ledger + fact-table + exact migration-name startup check) |
 | `governance.go` | `RegisterRelease`, `RecordReview`, `Grant`, `RevokeRelease`, `RevokeGrant` |
-| `authorize.go` | Single-statement `Authorize` and the fixed decision order |
+| `authorize.go` | Single-statement `Authorize`, `AuthorizeCapability` and the fixed decision order |
 | `rows.go` | SQL statements and row scanning |
 | `migrate.go` | Embedded migration list, `Migrator.Up`, `Migrate`, `GrantAppRole` |
 | `migrations/0001_capability_schema.sql` | First-slice `capability` schema, constraints and triggers |
 | `migrations/0002_builtin_review_f4_null.sql` | DB CHECK: F4-only metadata columns are NULL for builtin reviews |
+| `migrations/0003_skill_capability_type.sql` | Additive skill type: closed type/source pairing, sub_key shape and grant guard trigger |
 | `*_test.go` | Database-free checks and real-PostgreSQL tests (per-test temporary databases) |
 
 ## Quick start
@@ -79,7 +91,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-19). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+47). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -163,8 +175,10 @@ influence.
   same `(server_id, version, tool_name)` or the same `(capability_type,
   capability_id, version)` is `ErrConflict`; so is the same ID with any changed
   manifest field or actor/roles. `capability_id` must equal `ref.tool_name`
-  (single-tool Release), `capability_type` must be `tool`, `source_kind` must be
-  `builtin`, and `display_alias` is 0..64 bytes (`""` is stored as SQL NULL).
+  (the asset name) in both types; `capability_type` is `tool` with
+  `source_kind = builtin`, or, when `WithSkillType(true)` is set, `skill` with
+  `source_kind = department`. `display_alias` is 0..64 bytes (`""` is stored as
+  SQL NULL).
   There is no update path for any Release field: changing an alias or digest
   requires a new Release with a new version (and its own review and grant).
 - **Review binding.** The reviewer subject must differ from the Release's
@@ -193,8 +207,11 @@ influence.
   when `ObservedAt >= valid_until`. `ObservedAt` comes from the injected clock
   (default `time.Now`). `ReviewedAt` is never used for expiry.
 - **Grant.** `subject_kind` is `actor` or `role`; `subject`, `scope`, `ref` and
-  `sub_key` are exact strings. `sub_key` must equal `"tool:" + ref.tool_name`.
-  Wildcard characters `*` and `?` are rejected in `subject` and `scope` with
+  `sub_key` are exact strings. `sub_key` must equal `"tool:" + ref.tool_name`
+  for a tool Release, and `"skill:" + ref.tool_name` for a skill Release (only
+  accepted while `WithSkillType(true)` is set). The prefix must match the
+  referenced Release's `capability_type`; a mismatch is rejected with
+  `ErrInvalidInput` and by the `grants_guard_insert` trigger. Wildcard characters `*` and `?` are rejected in `subject` and `scope` with
   `ErrInvalidInput`; the database has matching CHECK constraints. The referenced
   Release must exist with the exact ref digest (`ErrReleaseNotFound` /
   `ErrDigestMismatch`). Granting to a revoked Release is allowed as a fact (a
@@ -335,6 +352,54 @@ triggers, or a superuser writes directly; the app role must never be an owner
 — see `GrantAppRole`) is reported as an error with zero decision, never as an allow
 (`TestCapabilityPGFailClosed` covers this corruption probe).
 
+## Additive skill asset type and neutral ports
+
+The same authority accepts `capability_type = 'skill'` behind the default-off
+feature flag `WithSkillType(true)`:
+
+- **Flag off (default).** `RegisterRelease` accepts only `tool` +
+  `source_kind = builtin` (legacy error message), `Grant` accepts only the
+  `tool:` sub_key, and `AuthorizeCapability` refuses skill references as
+  `capability_input_invalid` with a nil error. Existing tool governance and
+  `Authorize` behavior is unchanged.
+- **Flag on.** `RegisterRelease` accepts `capability_type = 'skill'` paired
+  with `source_kind = 'department'` and rejects unknown types, missing
+  versions/digests and mismatched source kinds with `ErrInvalidInput`. Skill
+  rows reuse the existing columns with asset semantics: `capability_id =
+  tool_name =` skill name, `tool_digest =` content-addressed body digest,
+  `server_id =` origin namespace. Review, grant, revoke and persistence are the
+  same commands and tables (no second registry, whitelist or revocation file).
+- **Lifecycle.** `active | revoked` only: a release is active until a
+  `RevokeRelease` row targets it; revocation takes effect on the next
+  `Authorize`/`AuthorizeCapability` call (`capability_release_revoked`). There
+  is no other transition, hot upgrade or downgrade.
+- **Registration is not availability.** A registered skill release is denied
+  until approved by a separate reviewer and granted to the caller/scope; the
+  skill grant `sub_key` is `skill:<skill-name>` and is pinned to the release
+  type in Go and by the `grants_guard_insert` trigger.
+- **Legacy port isolation.** `Authorize` (tool port) filters
+  `capability_type = 'tool'`, so a skill release is never resolvable through
+  the tool-only `contracts.CapabilityToolRef` even if its storage columns are
+  spelled as a tool ref.
+
+Neutral shapes in `asset.go` (additive; `contracts.CapabilityToolRef` and
+`contracts.CapabilityAuthorizer` keep their signatures):
+
+| Type | Meaning |
+|---|---|
+| `CapabilityRef` | neutral identity `{Type, ID, Version, Digest}`; `Type` is `tool` or `skill`; `CapabilityRefFromToolRef` maps the tool ref |
+| `SkillAsset` | minimal skill shape `{Name, Version, BodyDigest, Source, Lifecycle}`; `Source` must be the department self-produced marker `department`; `Lifecycle` is `active` or `revoked`; `Validate()` checks the closed values |
+| `CapabilityAsset` | interface `{Ref() CapabilityRef; State() LifecycleState}` implemented by `SkillAsset` |
+| `CapabilityAssetAuthorizer` | type-routed read port `AuthorizeCapability(ctx, caller, CapabilityRef, subKey) (CapabilityDecision, error)`; same facts and fixed decision order as `Authorize`; `Store` implements it |
+| `CapabilityDecision` | neutral decision mirroring `contracts.AuthorizationDecision` with a neutral `Ref` |
+
+The neutral port's lookup uses the release's unique capability-version key
+`(capability_type, capability_id, version)` plus the exact digest, and joins
+grants through the matched release's natural key. The tool port remains a
+single read-only SQL statement. The external-source vocabulary, D4 injection
+gates and cross-repository promotion of these ports to `VERA-Core/contracts`
+are not part of this increment.
+
 ## PostgreSQL schema, migrations and roles
 
 `capability` is owned by this module. It is not `agent`, has no foreign keys to
@@ -343,13 +408,19 @@ agent/exec/signal tables and never shares `agent.schema_migrations`.
 | Table | Purpose / notable keys and constraints |
 |---|---|
 | `capability.schema_migrations` | `version` PK, `name`, `applied_at`; module-owned ledger (initial bootstrap creates it) |
-| `capability.releases` | `release_id` PK; `capability_type='tool'`, `source_kind='builtin'`, `capability_id = tool_name`; non-blank fields; alias 1..64 bytes or NULL; registrar role recorded; `UNIQUE (server_id, version, tool_name)` and `UNIQUE (capability_type, capability_id, version)`; lookup index on the full ref |
-| `capability.reviews` | `review_seq` identity PK; `review_id` UNIQUE; FK `release_id`; self-FK `supersedes_review_id`; both digests; all F4 nullable columns present (NULL for builtin, enforced by migration 0002 CHECK `reviews_builtin_f4_null`); reviewer role recorded; verdict CHECK; non-blank rule/evidence; `supersedes <> review_id`; index `(release_id, review_seq DESC)` |
-| `capability.grants` | `grant_id` PK; subject kind CHECK; exact non-wildcard subject/scope; `sub_key = 'tool:' || tool_name`; FK `(server_id, version, tool_name)` → releases; grantor/roles recorded; self-grant CHECKs; lookup indexes |
+| `capability.releases` | `release_id` PK; `capability_type IN ('tool','skill')` paired with `source_kind` (`tool`+`builtin`, `skill`+`department`); `capability_id = tool_name` (asset name); non-blank fields; alias 1..64 bytes or NULL; registrar role recorded; `UNIQUE (server_id, version, tool_name)` and `UNIQUE (capability_type, capability_id, version)`; lookup index on the full ref |
+| `capability.reviews` | `review_seq` identity PK; `review_id` UNIQUE; FK `release_id`; self-FK `supersedes_review_id`; both digests; all F4 nullable columns present (NULL for builtin, enforced by migration 0002 CHECK `reviews_builtin_f4_null`; the Go validator still requires them NULL for every review on file); `source_kind IN ('builtin','department')`; reviewer role recorded; verdict CHECK; non-blank rule/evidence; `supersedes <> review_id`; index `(release_id, review_seq DESC)` |
+| `capability.grants` | `grant_id` PK; subject kind CHECK; exact non-wildcard subject/scope; `sub_key` shape `('tool:' || tool_name)` or `('skill:' || tool_name)` with the `grants_guard_insert` trigger pinning the prefix to the referenced release's `capability_type`; FK `(server_id, version, tool_name)` → releases; grantor/roles recorded; self-grant CHECKs; lookup indexes |
 | `capability.revocations` | `revocation_id` PK; target kind `release`/`grant`; non-blank target; revoker role recorded; reason non-blank and ≤ 1024 bytes; `UNIQUE (target_kind, target_id)` |
 
 Migrations are embedded (`migrations/*.sql`), versioned independently as
-`SchemaVersion = 2` (`0001_capability_schema`, `0002_builtin_review_f4_null`).
+`SchemaVersion = 3` (`0001_capability_schema`, `0002_builtin_review_f4_null`,
+`0003_skill_capability_type`). Migration 0003 is additive: it only relaxes the
+closed `capability_type`/`source_kind` checks to admit the paired
+`(skill, department)` rows, relaxes the grant `sub_key` CHECK to the two typed
+prefixes, and adds the `grants_guard_insert` trigger; existing tool rows and
+their constraints remain valid unchanged, and an older binary fails closed on
+a v3 ledger with `ErrSchemaVersionMismatch`.
 `Migrate(ctx, dsn)` / `NewMigrator(dsn).Up(ctx)`:
 
 - take a session advisory lock so concurrent migrators serialize;
@@ -462,8 +533,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 19
-`--- PASS:` lines (17 top-level tests + 2 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 47
+`--- PASS:` lines (25 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
@@ -509,7 +580,7 @@ Tests in this repository:
 | `TestCapabilityPGRevokeArms` | grant revocation leaves other grants, release revocation blocks all/new grants, tie-break `(granted_at DESC, grant_id DESC)`, new Grant restores only when Release stays unrevoked, reopen/re-seed does not revive, duplicate revocation returns existing ID, missing targets typed errors |
 | `TestCapabilityPGFailClosed` | unknown refs/wrong digest/version/server/tool; invalid caller/ref/subKey inputs return `Allowed=false`, `Reason=capability_input_invalid`, nil error, echoed ref/subKey and ObservedAt, empty IDs; wrong scope denies; canceled context/closed store/missing table return zero decision + error; corrupt effective review facts (reviewer==registrant or digest mismatch) return error + zero decision; healthy store works afterwards |
 | `TestCapabilityPGConcurrentRevokeVisibility` | uncommitted revocation/review invisible until commit, precheck allow then revocation before admission denies next read, concurrent Authorize during release revocation sees only the old allow state or new release_revoked (never allow after revoked), no stale cache |
-| `TestCapabilityPGMigrationAndSchemaCheck` | fresh DB missing schema; both migrations applied with exact names; no agent schema; table list; ledger future/empty row, renamed ledger row and missing `grants` table all rejected by `Open` (`ErrSchemaVersionMismatch`/`ErrSchemaMissing`); second Migrate no-op |
+| `TestCapabilityPGMigrationAndSchemaCheck` | fresh DB missing schema; all migrations applied with exact names; no agent schema; table list; ledger future/empty row, renamed ledger row and missing `grants` table all rejected by `Open` (`ErrSchemaVersionMismatch`/`ErrSchemaMissing`); second Migrate no-op |
 | `TestCapabilityPGMigrationSerializes` | concurrent Migrate serializes to one application of every embedded migration and one ledger row per migration; embedded migrations ordered/current |
 | `TestCapabilityPGAppRolePrivileges` | `GrantAppRole` rejects non-superuser schema owner, non-superuser table owner, a member inheriting column-level UPDATE, a direct DELETE grant, direct sequence USAGE/SELECT/UPDATE (zero partial provisioning and unchanged probe state), a member inheriting sequence USAGE, and a BYPASSRLS role; catalog privilege checks (including no sequence privileges for the clean app role); app-role Open + full lifecycle + revocation; app-role UPDATE/DELETE/TRUNCATE/DDL/ledger writes and `setval`/`nextval` rejected with 42501 and zero fact/sequence change; owner trigger rejection while triggers are enabled |
 | `TestPublicValidationWithoutDatabase` | blank DSN validation, sub_key helper and first-slice constants |
@@ -659,10 +730,33 @@ None of the items below is claimed as frozen owner/ADR text.
 7. **Not implemented (by CA-2 scope / not claimed).** Agent-side builtin adapter
    and manifest/digest projection, runtime wiring and `VERA_AGENT_CAPABILITY_MODE`
    startup switch (CA-3), direct HTTP route guard, composition-root seed/CLI,
-   audit/journal event projection, HTTP admin surface, MCP/Skill multi-tool
-   release tables, F4 non-builtin sources, grant conditions/expiry, in-flight
+   audit/journal event projection, HTTP admin surface, MCP multi-tool
+   release tables, skill discovery/loader/agent wiring, external skill sources,
+   F4 non-builtin sources, grant conditions/expiry, in-flight
    revocation, and any performance/caching claim. `Authorize` is always a single
    SQL round trip by design (no cache). The main repository was not modified.
+
+8. **Additive skill asset type (2026-12-31, not claimed as frozen spec).**
+   - The skill type is gated by `WithSkillType(bool)`, default `false`. The
+     flag lives on the `Store`; schema migration 0003 is applied
+     unconditionally and is additive, so a flag-off binary still uses the same
+     tool-only behavior on a v3 schema.
+   - `source_kind` admits only `department` for skills (core scope: internally
+     authored department skills). External sources and their injection gates
+     are deferred to a later additive change.
+   - For skill rows the existing single-asset columns carry the asset
+     identity (`capability_id = tool_name`, `tool_digest` = body digest,
+     `server_id` = origin namespace); the column names remain for backward
+     compatibility. `AssetDigest`/F4 metadata stays rejected for every review
+     by the Go validator (no skill path populates it yet; migration 0002's
+     `reviews_builtin_f4_null` already allows non-builtin rows to do so later).
+   - The neutral `CapabilityRef`/`CapabilityAsset`/`SkillAsset`/
+     `CapabilityAssetAuthorizer` shapes are declared in this module. Promoting
+     the cross-module port to `VERA-Core/contracts` (for agent-side
+     consumption) is a follow-up decision for the lead.
+   - `SkillAsset.Lifecycle` is a value shape only; the stored lifecycle is
+     derived from the append-only revocation facts (active until
+     `RevokeRelease`), with no archive/review/expiry states.
 
 ## License
 

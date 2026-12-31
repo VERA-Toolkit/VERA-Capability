@@ -13,6 +13,16 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// requireReleaseTypeEnabled fails closed when a governance command targets a
+// stored release whose capability_type is not active under the current
+// feature flag (for example a skill row written while the flag was enabled).
+func (s *Store) requireReleaseTypeEnabled(rel Release) error {
+	if rel.Manifest.CapabilityType == CapabilityTypeSkill && !s.skillTypeEnabled {
+		return invalidInput("capability_type %q is not enabled", CapabilityTypeSkill)
+	}
+	return nil
+}
+
 // RegisterRelease appends one immutable Release. It requires the
 // capability-registrar role. Replaying the same ReleaseID with identical
 // request fields (manifest plus actor subject and canonical sorted roles)
@@ -25,7 +35,7 @@ func (s *Store) RegisterRelease(ctx context.Context, actor TrustedActor, cmd Reg
 	if err != nil {
 		return Release{}, err
 	}
-	if err := validateReleaseCommand(cmd); err != nil {
+	if err := validateReleaseCommand(cmd, s.skillTypeEnabled); err != nil {
 		return Release{}, err
 	}
 	now := s.now()
@@ -164,6 +174,9 @@ func (s *Store) RecordReview(ctx context.Context, actor TrustedActor, cmd Record
 		if !found {
 			return fmt.Errorf("%w: %q", ErrReleaseNotFound, cmd.ReleaseID)
 		}
+		if err := s.requireReleaseTypeEnabled(rel); err != nil {
+			return err
+		}
 		if cmd.ReleaseDigest != rel.Manifest.ReleaseDigest || cmd.ToolDigest != rel.Manifest.Ref.Digest {
 			return fmt.Errorf("%w: review digests do not match release %q", ErrDigestMismatch, cmd.ReleaseID)
 		}
@@ -204,7 +217,7 @@ func (s *Store) Grant(ctx context.Context, actor TrustedActor, cmd GrantCommand)
 	if err != nil {
 		return Grant{}, err
 	}
-	if err := validateGrantCommand(cmd); err != nil {
+	if err := validateGrantCommand(cmd, s.skillTypeEnabled); err != nil {
 		return Grant{}, err
 	}
 	now := s.now()
@@ -235,6 +248,12 @@ func (s *Store) Grant(ctx context.Context, actor TrustedActor, cmd GrantCommand)
 		}
 		if rel.Manifest.Ref.Digest != cmd.Ref.Digest {
 			return fmt.Errorf("%w: grant digest does not match release %q", ErrDigestMismatch, rel.ReleaseID)
+		}
+		if err := s.requireReleaseTypeEnabled(rel); err != nil {
+			return err
+		}
+		if err := validateGrantSubKeyForType(rel.Manifest.CapabilityType, cmd.SubKey, cmd.Ref.ToolName); err != nil {
+			return err
 		}
 		inserted, err := scanGrant(tx.QueryRow(ctx, insertGrantSQL,
 			string(cmd.GrantID), string(cmd.SubjectKind), cmd.Subject, cmd.Scope,

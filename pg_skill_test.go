@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package capability_test
+
+import (
+	"strings"
+	"testing"
+
+	capability "github.com/VERA-Toolkit/VERA-Capability"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
+)
+
+const (
+	skillAssetName = "release-notes"
+	skillAssetVer  = "v1"
+	skillBodyHash  = "sha256:skill-body-v1"
+)
+
+func skillManifest() capability.ReleaseManifest {
+	return capability.ReleaseManifest{
+		Ref: contracts.CapabilityToolRef{
+			ServerID: "department", Version: skillAssetVer, ToolName: skillAssetName, Digest: skillBodyHash,
+		},
+		ReleaseDigest:  "sha256:release-skill-v1",
+		CapabilityType: capability.CapabilityTypeSkill,
+		CapabilityID:   skillAssetName,
+		SourceKind:     capability.SourceKindDepartment,
+		Owner:          "dept:platform",
+	}
+}
+
+func skillRegisterCmd() capability.RegisterReleaseCommand {
+	return capability.RegisterReleaseCommand{ReleaseID: "rel-skill-v1", Manifest: skillManifest()}
+}
+
+func skillRef() capability.CapabilityRef {
+	return capability.CapabilityRef{
+		Type: capability.CapabilityTypeSkill, ID: skillAssetName, Version: skillAssetVer, Digest: skillBodyHash,
+	}
+}
+
+func skillGrantCmd(id string, rel capability.Release) capability.GrantCommand {
+	ref := rel.Manifest.Ref
+	return capability.GrantCommand{
+		GrantID:     contracts.GrantID(id),
+		SubjectKind: capability.SubjectActor,
+		Subject:     runtimeSubject,
+		Scope:       runtimeScope,
+		Ref:         ref,
+		SubKey:      capability.SkillSubKey(ref.ToolName),
+	}
+}
+
+// openSkillStore opens a second pool against the same temporary database with
+// the additive skill type flag set as requested.
+func openSkillStore(t *testing.T, env *testEnv, enabled bool) *capability.Store {
+	t.Helper()
+	store, err := capability.Open(env.ctx(), env.dsn,
+		capability.WithClock(env.clock.Now), capability.WithSkillType(enabled))
+	requireNoError(t, err, "Open with skill flag")
+	t.Cleanup(store.Close)
+	return store
+}
+
+// checkCapabilityDecision asserts the neutral decision fields against the
+// expected reason, bound identifiers and echoed ref/subKey.
+func checkCapabilityDecision(t *testing.T, dec capability.CapabilityDecision, allowed bool,
+	reason contracts.AuthorizationReason, wantRelease, wantReview, wantGrant string,
+	wantRef capability.CapabilityRef, wantSubKey string) {
+	t.Helper()
+	if dec.Allowed != allowed {
+		t.Fatalf("decision.Allowed = %v, want %v (decision %+v)", dec.Allowed, allowed, dec)
+	}
+	if dec.Reason != reason {
+		t.Fatalf("decision.Reason = %q, want %q (decision %+v)", dec.Reason, reason, dec)
+	}
+	if !dec.Reason.Valid() {
+		t.Fatalf("decision.Reason %q is not in the closed vocabulary", dec.Reason)
+	}
+	if string(dec.ReleaseID) != wantRelease {
+		t.Fatalf("decision.ReleaseID = %q, want %q", dec.ReleaseID, wantRelease)
+	}
+	if string(dec.ReviewID) != wantReview {
+		t.Fatalf("decision.ReviewID = %q, want %q", dec.ReviewID, wantReview)
+	}
+	if string(dec.GrantID) != wantGrant {
+		t.Fatalf("decision.GrantID = %q, want %q", dec.GrantID, wantGrant)
+	}
+	if dec.Ref != wantRef {
+		t.Fatalf("decision.Ref = %+v, want %+v", dec.Ref, wantRef)
+	}
+	if dec.SubKey != wantSubKey {
+		t.Fatalf("decision.SubKey = %q, want %q", dec.SubKey, wantSubKey)
+	}
+	if !dec.ObservedAt.Equal(testBaseTime) {
+		t.Fatalf("decision.ObservedAt = %v, want %v", dec.ObservedAt, testBaseTime)
+	}
+}
+
+// TestCapabilityPGSkillTypeFlagOff proves the default (flag off) behavior is
+// the unchanged tool-only slice: skill commands are rejected with the legacy
+// message, tool governance and authorization still pass, and the neutral port
+// refuses skill references fail-closed while agreeing with the tool port.
+func TestCapabilityPGSkillTypeFlagOff(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+
+	_, err := env.store.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireErrorIs(t, err, capability.ErrInvalidInput, "RegisterRelease skill flag off")
+	if !strings.Contains(err.Error(), `capability_type must be "tool"`) {
+		t.Fatalf("flag-off skill error = %q, want legacy tool-only message", err.Error())
+	}
+	assertFactCounts(t, env, 0, 0, 0, 0)
+
+	rel, rev, gr := env.seedAllowed()
+	dec := env.authorizeDefault()
+	checkDecision(t, dec, true, contracts.AuthorizationReasonAllowed,
+		string(rel.ReleaseID), string(rev.ReviewID), string(gr.GrantID))
+
+	toolRef := capability.CapabilityRefFromToolRef(defaultManifest().Ref)
+	neutralDec, err := env.store.AuthorizeCapability(ctx, runtimeCaller(), toolRef, capability.ToolSubKey("read_file"))
+	requireNoError(t, err, "AuthorizeCapability tool flag off")
+	checkCapabilityDecision(t, neutralDec, true, contracts.AuthorizationReasonAllowed,
+		string(rel.ReleaseID), string(rev.ReviewID), string(gr.GrantID), toolRef, capability.ToolSubKey("read_file"))
+
+	skDec, err := env.store.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), capability.SkillSubKey(skillAssetName))
+	requireNoError(t, err, "AuthorizeCapability skill flag off")
+	checkCapabilityDecision(t, skDec, false, contracts.AuthorizationReasonInputInvalid,
+		"", "", "", skillRef(), capability.SkillSubKey(skillAssetName))
+	assertFactCounts(t, env, 1, 1, 1, 0)
+}
+
+// TestCapabilityPGSkillLifecycle proves the flag-on skill path on the same
+// authority facts: registration is not availability (review/grant required),
+// the skill release is unreachable through the legacy tool port, a skill grant
+// requires the skill sub_key, the neutral port authorizes it, and revocation
+// takes effect on the next decision.
+func TestCapabilityPGSkillLifecycle(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+	store := openSkillStore(t, env, true)
+
+	rel, err := store.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireNoError(t, err, "RegisterRelease skill flag on")
+	if rel.Manifest.CapabilityType != capability.CapabilityTypeSkill || rel.Manifest.SourceKind != capability.SourceKindDepartment {
+		t.Fatalf("skill release manifest = %+v", rel.Manifest)
+	}
+	assertFactCounts(t, env, 1, 0, 0, 0)
+
+	subKey := capability.SkillSubKey(skillAssetName)
+
+	// Registered but not reviewed, not granted: denied at review_missing.
+	dec, err := store.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability before review")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonReviewMissing,
+		string(rel.ReleaseID), "", "", skillRef(), subKey)
+
+	// The legacy tool port must not resolve a skill release even when the
+	// caller spells the skill's storage columns as a tool ref.
+	legacyRef := contracts.CapabilityToolRef{
+		ServerID: "department", Version: skillAssetVer, ToolName: skillAssetName, Digest: skillBodyHash,
+	}
+	legacyDec, err := store.Authorize(ctx, runtimeCaller(), legacyRef, capability.ToolSubKey(skillAssetName))
+	requireNoError(t, err, "legacy Authorize on skill release")
+	checkDecision(t, legacyDec, false, contracts.AuthorizationReasonReleaseUnknown, "", "", "")
+
+	rev, err := store.RecordReview(ctx, reviewerActor, defaultReviewCmd("rev-skill-1", rel))
+	requireNoError(t, err, "RecordReview skill")
+	if rev.SourceKind != capability.SourceKindDepartment {
+		t.Fatalf("skill review source_kind = %q", rev.SourceKind)
+	}
+
+	// Reviewed but not granted: denied at grant_missing.
+	dec, err = store.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability before grant")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonGrantMissing,
+		string(rel.ReleaseID), string(rev.ReviewID), "", skillRef(), subKey)
+
+	// A grant for a skill release with the tool prefix is refused and appends
+	// nothing.
+	wrongGrant := skillGrantCmd("grant-skill-wrong", rel)
+	wrongGrant.SubKey = capability.ToolSubKey(skillAssetName)
+	_, err = store.Grant(ctx, grantorActor, wrongGrant)
+	requireErrorIs(t, err, capability.ErrInvalidInput, "Grant skill release with tool sub_key")
+	assertFactCounts(t, env, 1, 1, 0, 0)
+
+	gr, err := store.Grant(ctx, grantorActor, skillGrantCmd("grant-skill-1", rel))
+	requireNoError(t, err, "Grant skill")
+	if gr.SubKey != subKey {
+		t.Fatalf("skill grant sub_key = %q, want %q", gr.SubKey, subKey)
+	}
+
+	dec, err = store.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability allowed")
+	checkCapabilityDecision(t, dec, true, contracts.AuthorizationReasonAllowed,
+		string(rel.ReleaseID), string(rev.ReviewID), string(gr.GrantID), skillRef(), subKey)
+
+	// The neutral port keeps tool parity in the same flag-on store.
+	toolRel := env.registerDefault()
+	toolRev := env.recordReview(defaultReviewCmd("rev-read-1", toolRel))
+	toolGr := env.grantDefault("grant-read-1", toolRel)
+	toolRef := capability.CapabilityRefFromToolRef(toolRel.Manifest.Ref)
+	neutralTool, err := store.AuthorizeCapability(ctx, runtimeCaller(), toolRef, capability.ToolSubKey("read_file"))
+	requireNoError(t, err, "AuthorizeCapability tool flag on")
+	checkCapabilityDecision(t, neutralTool, true, contracts.AuthorizationReasonAllowed,
+		string(toolRel.ReleaseID), string(toolRev.ReviewID), string(toolGr.GrantID),
+		toolRef, capability.ToolSubKey("read_file"))
+
+	// Soft revocation takes effect on the next decision.
+	_, err = store.RevokeRelease(ctx, revokerActor, capability.RevokeReleaseCommand{
+		RevocationID: "revoke-skill-release-1",
+		ReleaseID:    rel.ReleaseID,
+		Reason:       "superseded skill release",
+	})
+	requireNoError(t, err, "RevokeRelease skill")
+	dec, err = store.AuthorizeCapability(ctx, runtimeCaller(), skillRef(), subKey)
+	requireNoError(t, err, "AuthorizeCapability after revoke")
+	checkCapabilityDecision(t, dec, false, contracts.AuthorizationReasonReleaseRevoked,
+		string(rel.ReleaseID), "", "", skillRef(), subKey)
+
+	// The neutral asset shape reports the revoked lifecycle state.
+	revokedAsset := capability.SkillAsset{
+		Name: skillAssetName, Version: skillAssetVer, BodyDigest: skillBodyHash,
+		Source: capability.SkillSourceDepartment, Lifecycle: capability.LifecycleRevoked,
+	}
+	requireNoError(t, revokedAsset.Validate(), "revoked SkillAsset.Validate")
+	if revokedAsset.State() != capability.LifecycleRevoked || revokedAsset.Ref() != skillRef() {
+		t.Fatalf("revoked skill asset = %+v", revokedAsset)
+	}
+	assertFactCounts(t, env, 2, 2, 2, 1)
+}
+
+// TestCapabilityPGSkillRejectionsAndSchemaGuards proves flag-on validation
+// rejections, the flag-off fail-closed behavior on existing skill rows, and
+// the additive migration's database-level second-line constraints and trigger.
+func TestCapabilityPGSkillRejectionsAndSchemaGuards(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.ctx()
+	store := openSkillStore(t, env, true)
+
+	rejections := []struct {
+		name   string
+		mutate func(*capability.RegisterReleaseCommand)
+	}{
+		{"missing version", func(c *capability.RegisterReleaseCommand) {
+			c.Manifest.Ref.Version = ""
+		}},
+		{"unknown type", func(c *capability.RegisterReleaseCommand) {
+			c.Manifest.CapabilityType = "mcp"
+		}},
+		{"skill with builtin source", func(c *capability.RegisterReleaseCommand) {
+			c.Manifest.SourceKind = capability.SourceKindBuiltin
+		}},
+		{"tool with department source", func(c *capability.RegisterReleaseCommand) {
+			c.Manifest = defaultManifest()
+			c.Manifest.SourceKind = capability.SourceKindDepartment
+		}},
+		{"skill blank body digest", func(c *capability.RegisterReleaseCommand) {
+			c.Manifest.Ref.Digest = " "
+		}},
+	}
+	for _, tc := range rejections {
+		cmd := skillRegisterCmd()
+		tc.mutate(&cmd)
+		_, err := store.RegisterRelease(ctx, registrarActor, cmd)
+		requireErrorIs(t, err, capability.ErrInvalidInput, "RegisterRelease "+tc.name)
+	}
+	assertFactCounts(t, env, 0, 0, 0, 0)
+
+	rel, err := store.RegisterRelease(ctx, registrarActor, skillRegisterCmd())
+	requireNoError(t, err, "RegisterRelease skill")
+	rev, err := store.RecordReview(ctx, reviewerActor, defaultReviewCmd("rev-skill-1", rel))
+	requireNoError(t, err, "RecordReview skill")
+	if rev.SourceKind != capability.SourceKindDepartment || rev.AssetDigest != nil {
+		t.Fatalf("skill review = %+v", rev)
+	}
+
+	// Flag-off store fails closed on existing skill rows.
+	_, err = env.store.RecordReview(ctx, reviewerActor, defaultReviewCmd("rev-skill-2", rel))
+	requireErrorIs(t, err, capability.ErrInvalidInput, "flag-off RecordReview on skill release")
+	_, err = env.store.Grant(ctx, grantorActor, skillGrantCmd("grant-skill-1", rel))
+	requireErrorIs(t, err, capability.ErrInvalidInput, "flag-off Grant skill sub_key")
+	if !strings.Contains(err.Error(), `sub_key must equal "tool:release-notes"`) {
+		t.Fatalf("flag-off skill grant error = %q, want legacy tool-only message", err.Error())
+	}
+	assertFactCounts(t, env, 1, 1, 0, 0)
+
+	// Database-level second line: the relaxed checks still pin the pairing
+	// and the per-type sub_key prefix.
+	rawBadSource := `INSERT INTO capability.releases
+		(release_id, capability_type, capability_id, version, server_id, tool_name, tool_digest,
+		 release_digest, source_kind, owner, registered_by_actor, registered_by_roles, registered_at)
+		VALUES ('raw-skill-bad-source', 'skill', 'bad-skill', 'v1', 'department', 'bad-skill',
+		 'sha256:bad', 'sha256:release-bad', 'builtin', 'dept:platform',
+		 'service:registrar', ARRAY['capability-registrar'], now())`
+	_, err = env.ownerPool.Exec(ctx, rawBadSource)
+	requireSQLState(t, err, "23514")
+
+	rawWrongPrefix := `INSERT INTO capability.grants
+		(grant_id, subject_kind, subject, scope, server_id, version, tool_name, tool_digest, sub_key,
+		 granted_by_actor, granted_by_roles, granted_at)
+		VALUES ('raw-skill-wrong-prefix', 'actor', 'service:agent', 'scope-alpha', 'department', 'v1',
+		 'release-notes', 'sha256:skill-body-v1', 'tool:release-notes',
+		 'service:grantor', ARRAY['capability-grantor'], now())`
+	_, err = env.ownerPool.Exec(ctx, rawWrongPrefix)
+	requireSQLState(t, err, "23514")
+
+	rawUnknownPrefix := `INSERT INTO capability.grants
+		(grant_id, subject_kind, subject, scope, server_id, version, tool_name, tool_digest, sub_key,
+		 granted_by_actor, granted_by_roles, granted_at)
+		VALUES ('raw-skill-unknown-prefix', 'actor', 'service:agent', 'scope-alpha', 'department', 'v1',
+		 'release-notes', 'sha256:skill-body-v1', 'asset:release-notes',
+		 'service:grantor', ARRAY['capability-grantor'], now())`
+	_, err = env.ownerPool.Exec(ctx, rawUnknownPrefix)
+	requireSQLState(t, err, "23514")
+	assertFactCounts(t, env, 1, 1, 0, 0)
+}

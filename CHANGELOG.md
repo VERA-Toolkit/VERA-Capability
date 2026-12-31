@@ -2,6 +2,32 @@
 
 All notable changes to `VERA-Capability` are recorded here.
 
+## [Unreleased] — 2026-12-31 — Additive skill asset type
+
+- **Migration 0003 (`skill_capability_type`).** Additive schema extension to
+  the same tables: `capability_type IN ('tool','skill')` paired with
+  `source_kind` (`tool`+`builtin`, `skill`+`department`), reviews
+  `source_kind IN ('builtin','department')`, grant `sub_key` shape accepting
+  `tool:<name>` or `skill:<name>` plus the `grants_guard_insert` trigger
+  pinning the prefix to the referenced release's type. Existing tool rows and
+  constraints stay valid; `SchemaVersion` is now 3.
+- **Neutral asset ports (`asset.go`).** Additive `CapabilityRef`,
+  `CapabilityAsset`, `SkillAsset`, `CapabilityDecision` and
+  `CapabilityAssetAuthorizer` (`AuthorizeCapability`) alongside the unchanged
+  tool-only `contracts.CapabilityToolRef` / `contracts.CapabilityAuthorizer`.
+  The legacy `Authorize` query filters `capability_type = 'tool'` so skill
+  releases are unreachable from the tool port.
+- **Default-off feature flag `WithSkillType(bool)`.** Flag off keeps the exact
+  tool-only validation/error messages and refuses skill references as
+  `capability_input_invalid`. Flag on accepts skill registration, review,
+  grant (`skill:<name>` sub_key), revocation and neutral authorization with
+  the same role gates, idempotency and decision order; registration is not
+  availability, and revocation takes effect on the next decision.
+- **Tests.** Five database-free internal validation/contract tests and three
+  real-PostgreSQL tests (flag-off legacy behavior, flag-on lifecycle including
+  revoked, rejections and raw-SQL constraint/trigger guards); acceptance
+  `--- PASS:` count is now 47.
+
 ## [Unreleased] — 2026-12-16 — CA-2 std re-review R1/R2
 
 - **R1 sequence privileges in `GrantAppRole`.** The ownership/privilege
