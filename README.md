@@ -105,7 +105,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-61). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+62). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -557,8 +557,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 61
-`--- PASS:` lines (39 top-level tests + 22 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 62
+`--- PASS:` lines (40 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
@@ -611,7 +611,8 @@ Tests in this repository:
 | `TestCapabilityPGMCPRegisterExpandsPerToolReleases` | one MCP server release expands atomically into sorted per-tool release rows sharing the snapshot digest; identical replay returns original rows without new facts; changed field/natural-key conflicts; over-long qualified name refused without rows; supplier source kind accepted; raw SQL rejects unpaired source kind, wrong capability id shape, wrong grant sub_key and snapshot-less MCP review |
 | `TestCapabilityPGMCPReviewGrantAuthorizeExactTool` | MCP review persists F4 fields and requires `asset_snapshot_ref`; replay idempotent; self-review refused; grant uses exact `(server_id, version, tool_name)` + `mcp:` sub_key; ungranted tool is `grant_missing`, wrong digest `release_unknown`, wrong sub_key refused; neutral `AuthorizeCapability` port authorizes the same tool; new version does not inherit grants; `ListMCPReleases` returns active rows |
 | `TestCapabilityPGMCPRevokeVersionBlocksAllTools` | `RevokeMCPServerVersion` appends one release revocation per tool in one transaction, blocks both tools (`release_revoked` on both ports), derives revoked lifecycle in `ListMCPReleases`, is idempotent on replay, conflicts on changed reason, returns `*AlreadyRevokedError` for another id, refuses non-MCP or unknown versions, and facts survive a fresh store after restart |
-| `TestCapabilityPGMCPFlagOffParity` | a default flag-off store rejects MCP register/authorize/neutral-authorize/list/revoke/grant/review as input invalid while the legacy tool register-review-grant-authorize flow still succeeds unchanged |
+| `TestCapabilityPGMCPRegisterRejectsConflictingToolSets` | after a full server release registration, a same-ReleaseID disjoint tool subset with a different digest, a different-ReleaseID disjoint tool set on the same `(server_id, version)`, a strict same-ReleaseID subset and a ReleaseID prefix borrowed by another server/version all return `ErrConflict` with zero new rows; an identical full-overlap replay still returns the original receipt |
+| `TestCapabilityPGMCPFlagOffParity` | a default flag-off store rejects MCP register/authorize/neutral-authorize/list/revoke/grant/review as input invalid (including a `tool:` sub_key grant naming an existing MCP release), while the legacy tool register-review-grant-authorize flow still succeeds unchanged |
 
 Last recorded run (2026-12-16, Windows host, Go 1.27.5 toolchain for the
 `go 1.27.4` module, PostgreSQL 16.16):
@@ -821,9 +822,12 @@ None of the items below is claimed as frozen owner/ADR text.
 
 9. **Additive MCP asset type (2026-12-31, not claimed as frozen spec).**
    - The MCP type is gated by `WithMCPType(bool)`, default `false`; migration
-     0004 is applied unconditionally and is additive. Rollback is the feature
-     flag (a flag-off binary refuses every MCP command/reference fail-closed)
-     and/or reverting the commit; facts stay append-only and are never deleted.
+     0004 is applied unconditionally and is additive. The usable rollback is
+     the feature flag on the same v4 schema (a flag-off binary refuses every
+     MCP command/reference fail-closed and keeps legacy tool/skill behavior).
+     Reverting the binary alone requires matching schema state: a schema-v3
+     binary fails closed on a v4 ledger with `ErrSchemaVersionMismatch`; facts
+     stay append-only and are never deleted.
    - One server release is expanded into per-tool release rows in the same
      table (no separate server/tool registry tables). `ReleaseID` is the
      server release identity and each row derives `<ReleaseID>:<tool_name>`.

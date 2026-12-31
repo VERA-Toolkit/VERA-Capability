@@ -506,6 +506,62 @@ func TestCapabilityPGMCPRevokeVersionBlocksAllTools(t *testing.T) {
 	}
 }
 
+func TestCapabilityPGMCPRegisterRejectsConflictingToolSets(t *testing.T) {
+	env := newMCPTestEnv(t)
+	base := mcpRegisterCmd(mcpTestReleaseID, mcpTestVersion, mcpTwoTools())
+	receipt, err := env.store.RegisterMCPServerRelease(env.ctx(), registrarActor, base)
+	requireNoError(t, err, "register base mcp server release")
+	before := env.count("releases")
+
+	// Full overlap with identical fields remains an idempotent replay.
+	replay, err := env.store.RegisterMCPServerRelease(env.ctx(), registrarActor, base)
+	requireNoError(t, err, "full overlap replay")
+	if !reflect.DeepEqual(receipt, replay) || env.count("releases") != before {
+		t.Fatalf("full overlap replay changed facts: %+v vs %+v", receipt, replay)
+	}
+
+	// Case 1: same ReleaseID with a disjoint tool subset and a different
+	// digest must conflict instead of mixing rows under the same release.
+	disjointSameID := mcpRegisterCmd(mcpTestReleaseID, mcpTestVersion, []capability.MCPToolSpec{
+		{ToolName: "ping", ToolDigest: "sha256:tool-ping-v1"},
+	})
+	disjointSameID.ReleaseDigest = "sha256:mcp-snapshot-v2"
+	_, err = env.store.RegisterMCPServerRelease(env.ctx(), registrarActor, disjointSameID)
+	requireErrorIs(t, err, capability.ErrConflict, "same release id with disjoint tool subset")
+	if got := env.count("releases"); got != before {
+		t.Fatalf("releases after disjoint same-id conflict = %d, want %d", got, before)
+	}
+
+	// Case 2: same (server_id, version) with a different ReleaseID and a
+	// disjoint tool subset must also conflict.
+	disjointOtherID := mcpRegisterCmd("rel-mcp-other-set", mcpTestVersion, []capability.MCPToolSpec{
+		{ToolName: "ping", ToolDigest: "sha256:tool-ping-v1"},
+	})
+	disjointOtherID.ReleaseDigest = "sha256:mcp-snapshot-v2"
+	_, err = env.store.RegisterMCPServerRelease(env.ctx(), registrarActor, disjointOtherID)
+	requireErrorIs(t, err, capability.ErrConflict, "different release id with disjoint tool subset on same server version")
+	if got := env.count("releases"); got != before {
+		t.Fatalf("releases after disjoint other-id conflict = %d, want %d", got, before)
+	}
+
+	// Case 3: a strict subset under the same ReleaseID conflicts as well, and
+	// a same ReleaseID borrowed by another server/version conflicts on prefix.
+	subset := mcpRegisterCmd(mcpTestReleaseID, mcpTestVersion, []capability.MCPToolSpec{
+		{ToolName: "search", ToolDigest: "sha256:tool-search-v1"},
+	})
+	_, err = env.store.RegisterMCPServerRelease(env.ctx(), registrarActor, subset)
+	requireErrorIs(t, err, capability.ErrConflict, "same release id with strict tool subset")
+	prefixBorrowed := mcpRegisterCmd(mcpTestReleaseID, "v9", []capability.MCPToolSpec{
+		{ToolName: "other_tool", ToolDigest: "sha256:tool-other-v9"},
+	})
+	prefixBorrowed.ServerID = "othersvc"
+	_, err = env.store.RegisterMCPServerRelease(env.ctx(), registrarActor, prefixBorrowed)
+	requireErrorIs(t, err, capability.ErrConflict, "release id prefix borrowed by another server version")
+	if got := env.count("releases"); got != before {
+		t.Fatalf("releases after subset/prefix conflicts = %d, want %d", got, before)
+	}
+}
+
 func TestCapabilityPGMCPFlagOffParity(t *testing.T) {
 	env := newMCPTestEnv(t)
 	receipt, err := env.store.RegisterMCPServerRelease(env.ctx(), registrarActor,
@@ -552,6 +608,15 @@ func TestCapabilityPGMCPFlagOffParity(t *testing.T) {
 		Scope: runtimeScope, Ref: searchRel.Manifest.Ref, SubKey: capability.MCPSubKey("search"),
 	})
 	requireErrorIs(t, err, capability.ErrInvalidInput, "mcp grant with flag off")
+	grantsBefore := env.count("grants")
+	_, err = flagOff.Grant(env.ctx(), independentGrantor, capability.GrantCommand{
+		GrantID: "grant-mcp-off-tool-subkey", SubjectKind: capability.SubjectRole, Subject: "agent-runtime",
+		Scope: runtimeScope, Ref: searchRel.Manifest.Ref, SubKey: capability.ToolSubKey("search"),
+	})
+	requireErrorIs(t, err, capability.ErrInvalidInput, "tool sub_key grant on existing mcp release with flag off")
+	if got := env.count("grants"); got != grantsBefore {
+		t.Fatalf("grants count changed after flag-off type gate: got %d want %d", got, grantsBefore)
+	}
 	_, err = flagOff.RecordReview(env.ctx(), reviewerActor, capability.RecordReviewCommand{
 		ReviewID: "review-off-replay", ReleaseID: searchRel.ReleaseID,
 		ReleaseDigest: searchRel.Manifest.ReleaseDigest, ToolDigest: searchRel.Manifest.Ref.Digest,
