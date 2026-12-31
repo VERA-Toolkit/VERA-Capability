@@ -639,3 +639,81 @@ func TestCapabilityPGMCPFlagOffParity(t *testing.T) {
 		t.Fatalf("tool authorize with mcp flag off denied: %+v", toolDec)
 	}
 }
+
+func TestCapabilityPGMCPReleaseReviewStatesProjection(t *testing.T) {
+	env := newMCPTestEnv(t)
+	receipt, err := env.store.RegisterMCPServerRelease(env.ctx(), registrarActor,
+		mcpRegisterCmd(mcpTestReleaseID, mcpTestVersion, mcpTwoTools()))
+	requireNoError(t, err, "register mcp server release")
+	byTool := mcpReceiptByTool(t, receipt)
+	searchRel, indexRel := byTool["search"], byTool["index_doc"]
+
+	// Both tools start without any review.
+	states, err := env.store.ListMCPReleaseReviewStates(env.ctx())
+	requireNoError(t, err, "list review states before review")
+	if len(states) != 2 {
+		t.Fatalf("review states = %d, want 2", len(states))
+	}
+	for _, rec := range states {
+		if rec.Lifecycle != capability.LifecycleActive || rec.ReviewState != capability.MCPReviewStateMissing || rec.ReviewID != "" {
+			t.Fatalf("unreviewed state = %+v, want active/missing", rec)
+		}
+	}
+
+	// Approve search, reject index_doc; the projection reports newest review per tool.
+	searchReview := env.mcpReviewTool(searchRel, "review-mcp-search-v1")
+	_, err = env.store.RecordReview(env.ctx(), reviewerActor, capability.RecordReviewCommand{
+		ReviewID: "review-mcp-index-reject", ReleaseID: indexRel.ReleaseID,
+		ReleaseDigest: indexRel.Manifest.ReleaseDigest, ToolDigest: indexRel.Manifest.Ref.Digest,
+		Verdict: capability.VerdictRejected, RuleVersion: "mcp-review-v1",
+		EvidenceDigest: "sha256:reject-index", AssetSnapshotRef: strPtr("snapshot://mcp/index/reject"),
+	})
+	requireNoError(t, err, "reject index review")
+	states, err = env.store.ListMCPReleaseReviewStates(env.ctx())
+	requireNoError(t, err, "list review states after review")
+	if len(states) != 2 {
+		t.Fatalf("review states = %d, want 2", len(states))
+	}
+	for _, rec := range states {
+		switch rec.ToolName {
+		case "search":
+			if rec.ReviewState != capability.MCPReviewStateApproved || rec.ReviewID != searchReview.ReviewID || rec.ReviewVerdict != string(capability.VerdictApproved) {
+				t.Fatalf("search state = %+v, want approved with review id", rec)
+			}
+			if rec.ReviewReleaseDigest != searchRel.Manifest.ReleaseDigest || rec.ReviewToolDigest != searchRel.Manifest.Ref.Digest {
+				t.Fatalf("search review digests = %+v", rec)
+			}
+		case "index_doc":
+			if rec.ReviewState != capability.MCPReviewStateRejected || rec.ReviewVerdict != string(capability.VerdictRejected) {
+				t.Fatalf("index state = %+v, want rejected", rec)
+			}
+		default:
+			t.Fatalf("unexpected tool %q", rec.ToolName)
+		}
+	}
+
+	// Revoke the version: lifecycle derives revoked while review state is unchanged.
+	_, err = env.store.RevokeMCPServerVersion(env.ctx(), revokerActor, capability.RevokeMCPServerVersionCommand{
+		RevocationID: "rev-mcp-review-states", ServerID: mcpTestServerID, Version: mcpTestVersion, Reason: "withdraw",
+	})
+	requireNoError(t, err, "revoke server version")
+	states, err = env.store.ListMCPReleaseReviewStates(env.ctx())
+	requireNoError(t, err, "list review states after revoke")
+	for _, rec := range states {
+		if rec.Lifecycle != capability.LifecycleRevoked {
+			t.Fatalf("post-revoke lifecycle = %q, want revoked", rec.Lifecycle)
+		}
+		if rec.ToolName == "search" && rec.ReviewState != capability.MCPReviewStateApproved {
+			t.Fatalf("post-revoke search review state = %q, want approved", rec.ReviewState)
+		}
+	}
+}
+
+func TestCapabilityPGMCPReviewStatesFlagAndMissingReview(t *testing.T) {
+	env := newMCPTestEnv(t)
+	flagOff, err := capability.Open(env.ctx(), env.dsn, capability.WithClock(env.clock.Now), capability.WithSkillType(true))
+	requireNoError(t, err, "open flag-off store")
+	t.Cleanup(flagOff.Close)
+	_, err = flagOff.ListMCPReleaseReviewStates(env.ctx())
+	requireErrorIs(t, err, capability.ErrInvalidInput, "review state listing with flag off")
+}

@@ -105,7 +105,7 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-62). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+65). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
 `SKIP` for the real-PG tests and is not acceptance evidence. CI
@@ -557,8 +557,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 62
-`--- PASS:` lines (40 top-level tests + 22 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 65
+`--- PASS:` lines (43 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
@@ -880,6 +880,7 @@ feature flag `WithMCPType(true)`:
   `AuthorizeCapability` accepts `CapabilityRef{Type: "mcp", ID:
   "<server_id>:<tool_name>", ...}`. Every decision still reads current
   committed facts in one statement; new versions do not inherit grants.
+- **Review-state projection.** `ListMCPReleaseReviewStates(ctx)` returns every MCP per-tool release with its derived lifecycle and the derived state of its latest review (`missing`, `rejected`, `mismatched`, `expired`, `malformed`, `approved`), additive to `ListMCPReleases` and flag-gated the same way. Consumers that expose tool metadata require `active` with `approved` latest review and matching digests.
 - **Server-version revocation.** `RevokeMCPServerVersion(ctx, actor, cmd)`
   appends one release revocation per tool row of `(server_id, version)` in a
   single transaction (derived ids `<revocation_id>:<tool_name>`, ordered by
