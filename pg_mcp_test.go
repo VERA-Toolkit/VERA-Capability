@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	capability "github.com/VERA-Toolkit/VERA-Capability"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
@@ -85,6 +86,27 @@ func (e *testEnv) mcpReviewTool(rel capability.Release, reviewID string) capabil
 	})
 	if err != nil {
 		e.t.Fatalf("review mcp release %s: %v", rel.ReleaseID, err)
+	}
+	return rec
+}
+
+func (e *testEnv) mcpReviewToolWith(rel capability.Release, reviewID string, verdict capability.ReviewVerdict, validUntil *time.Time, supersedes *contracts.ReviewID) capability.ReviewRecord {
+	e.t.Helper()
+	snapshot := "snapshot://mcp/" + rel.Manifest.Ref.ServerID + "/" + rel.Manifest.Ref.Version
+	transport := "http"
+	assetDigest := "sha256:asset-" + rel.Manifest.Ref.ToolName
+	credential := "credential-ref:" + rel.Manifest.Ref.ServerID
+	rec, err := e.store.RecordReview(e.ctx(), reviewerActor, capability.RecordReviewCommand{
+		ReviewID: contracts.ReviewID(reviewID), ReleaseID: rel.ReleaseID,
+		ReleaseDigest: rel.Manifest.ReleaseDigest, ToolDigest: rel.Manifest.Ref.Digest,
+		Verdict: verdict, RuleVersion: "mcp-review-v1",
+		EvidenceDigest: "sha256:evidence-" + rel.Manifest.Ref.ToolName,
+		AssetDigest:    &assetDigest, AssetSnapshotRef: &snapshot,
+		TransportKind: &transport, CredentialRef: &credential,
+		ValidUntil: validUntil, SupersedesReviewID: supersedes,
+	})
+	if err != nil {
+		e.t.Fatalf("review mcp release %s (%s): %v", rel.ReleaseID, reviewID, err)
 	}
 	return rec
 }
@@ -716,4 +738,43 @@ func TestCapabilityPGMCPReviewStatesFlagAndMissingReview(t *testing.T) {
 	t.Cleanup(flagOff.Close)
 	_, err = flagOff.ListMCPReleaseReviewStates(env.ctx())
 	requireErrorIs(t, err, capability.ErrInvalidInput, "review state listing with flag off")
+}
+
+func TestCapabilityPGMCPReviewStatesSupersedeAndClockExpiry(t *testing.T) {
+	env := newMCPTestEnv(t)
+	receipt, err := env.store.RegisterMCPServerRelease(env.ctx(), registrarActor,
+		mcpRegisterCmd(mcpTestReleaseID, mcpTestVersion, []capability.MCPToolSpec{{ToolName: "search", ToolDigest: "sha256:tool-search-v1"}}))
+	requireNoError(t, err, "register mcp server release")
+	release := mcpReceiptByTool(t, receipt)["search"]
+
+	firstValidUntil := env.clock.Now().Add(time.Hour)
+	first := env.mcpReviewToolWith(release, "review-mcp-supersede-1", capability.VerdictApproved, &firstValidUntil, nil)
+	states, err := env.store.ListMCPReleaseReviewStates(env.ctx())
+	requireNoError(t, err, "list states after first review")
+	if len(states) != 1 || states[0].ReviewState != capability.MCPReviewStateApproved || states[0].ReviewID != first.ReviewID {
+		t.Fatalf("states after first review = %+v", states)
+	}
+
+	env.clock.Advance(2 * time.Hour)
+	states, err = env.store.ListMCPReleaseReviewStates(env.ctx())
+	requireNoError(t, err, "list states after clock expiry")
+	if len(states) != 1 || states[0].ReviewState != capability.MCPReviewStateExpired || states[0].ReviewID != first.ReviewID {
+		t.Fatalf("states after expiry = %+v, want expired", states)
+	}
+
+	secondValidUntil := env.clock.Now().Add(time.Hour)
+	second := env.mcpReviewToolWith(release, "review-mcp-supersede-2", capability.VerdictRejected, &secondValidUntil, &first.ReviewID)
+	states, err = env.store.ListMCPReleaseReviewStates(env.ctx())
+	requireNoError(t, err, "list states after superseding rejected review")
+	if len(states) != 1 || states[0].ReviewState != capability.MCPReviewStateRejected || states[0].ReviewID != second.ReviewID {
+		t.Fatalf("states after supersede = %+v, want latest rejected", states)
+	}
+
+	thirdValidUntil := env.clock.Now().Add(time.Hour)
+	third := env.mcpReviewToolWith(release, "review-mcp-supersede-3", capability.VerdictApproved, &thirdValidUntil, &second.ReviewID)
+	states, err = env.store.ListMCPReleaseReviewStates(env.ctx())
+	requireNoError(t, err, "list states after superseding approved review")
+	if len(states) != 1 || states[0].ReviewState != capability.MCPReviewStateApproved || states[0].ReviewID != third.ReviewID {
+		t.Fatalf("states after renewed approval = %+v", states)
+	}
 }
