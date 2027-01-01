@@ -11,18 +11,19 @@ import (
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
-// MCPReviewState is the closed derived state of one MCP release's latest
-// review. Only MCPReviewStateApproved should be treated as reviewed for
-// exposure; availability is still decided by Authorize/AuthorizeCapability.
-type MCPReviewState string
+// MCPReviewState aliases the closed derived state vocabulary owned by
+// contracts: the state of one MCP release's latest review. Only
+// MCPReviewStateApproved should be treated as reviewed for exposure;
+// availability is still decided by Authorize/AuthorizeCapability.
+type MCPReviewState = contracts.MCPReviewState
 
 const (
-	MCPReviewStateMissing    MCPReviewState = "missing"
-	MCPReviewStateRejected   MCPReviewState = "rejected"
-	MCPReviewStateMismatched MCPReviewState = "mismatched"
-	MCPReviewStateExpired    MCPReviewState = "expired"
-	MCPReviewStateMalformed  MCPReviewState = "malformed"
-	MCPReviewStateApproved   MCPReviewState = "approved"
+	MCPReviewStateMissing    = contracts.MCPReviewStateMissing
+	MCPReviewStateRejected   = contracts.MCPReviewStateRejected
+	MCPReviewStateMismatched = contracts.MCPReviewStateMismatched
+	MCPReviewStateExpired    = contracts.MCPReviewStateExpired
+	MCPReviewStateMalformed  = contracts.MCPReviewStateMalformed
+	MCPReviewStateApproved   = contracts.MCPReviewStateApproved
 )
 
 // MCPReleaseReviewRecord is one MCP per-tool release fact plus the derived

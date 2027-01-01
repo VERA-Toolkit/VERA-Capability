@@ -4,6 +4,8 @@ All notable changes to `VERA-Capability` are recorded here.
 
 ## [Unreleased] — 2026-12-31 — Additive MCP asset type
 
+- **Neutral MCP identity vocabulary.** The MCP sub_key, capability-id and qualified-name constructors, the 64-byte qualified-name bound, the identity-part grammar validator, and the closed lifecycle and MCP review-state sets now delegate to / alias the neutral definitions in `VERA-Core/contracts`. Exported values, error taxonomy, validation results and behavior are unchanged; the acceptance `--- PASS:` count remains 67.
+
 - **MCP release review-state projection.** Add `ListMCPReleaseReviewStates(ctx)` returning every MCP per-tool release with lifecycle and the derived latest-review state (`missing`/`rejected`/`mismatched`/`expired`/`malformed`/`approved`), computed from the highest `review_seq` row with digest/self-review/expiry checks; additive read-only query, flag-gated, existing listing unchanged. Additive `snapshot_digest` projection field aliases the shared per-server release digest for runtime snapshot checks. Acceptance `--- PASS:` count is now 67 (adds real-PG coverage for review supersede ordering and clock-driven review expiry, plus shared canonical digest vectors).
 
 - **Migration 0004 (`mcp_capability_type`).** Additive schema extension of the
