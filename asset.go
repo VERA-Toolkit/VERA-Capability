@@ -37,40 +37,42 @@ const (
 	// SourceKindSupplier is the source_kind for a supplier-provided MCP server
 	// release.
 	SourceKindSupplier = "supplier"
-	// MCPSubKeyPrefix is prepended to an MCP tool name to form the exact
-	// sub_key ("mcp:<tool_name>"), mirroring SubKeyPrefix for tools.
-	MCPSubKeyPrefix = "mcp:"
+	// MCPSubKeyPrefix is the neutral sub_key prefix owned by contracts.
+	MCPSubKeyPrefix = contracts.MCPSubKeyPrefix
 	// MaxMCPQualifiedToolNameBytes bounds the full model-visible qualified name
 	// "mcp:<server_id>:<tool_name>". It matches the existing bounded tool-name
 	// slot in the runtime, so a registration that would be truncated is
 	// refused instead of being truncated at use time.
-	MaxMCPQualifiedToolNameBytes = 64
+	MaxMCPQualifiedToolNameBytes = contracts.MCPMaxQualifiedToolNameBytes
 )
 
 // MCPSubKey returns the exact sub_key for an MCP tool name.
-func MCPSubKey(toolName string) string { return MCPSubKeyPrefix + toolName }
+func MCPSubKey(toolName string) string { return contracts.MCPSubKey(toolName) }
 
 // MCPCapabilityID returns the neutral capability identity for one MCP tool
 // row. The server id and tool name are each restricted to a character set
 // that excludes ':', so the identity is unambiguous and unique across servers
 // while preserving the existing (capability_type, capability_id, version) key.
-func MCPCapabilityID(serverID, toolName string) string { return serverID + ":" + toolName }
+func MCPCapabilityID(serverID, toolName string) string {
+	return contracts.MCPCapabilityID(serverID, toolName)
+}
 
 // MCPQualifiedToolName returns the stable qualified tool name exposed to the
 // model for one MCP tool.
 func MCPQualifiedToolName(serverID, toolName string) string {
-	return MCPSubKeyPrefix + serverID + ":" + toolName
+	return contracts.MCPQualifiedToolName(serverID, toolName)
 }
 
-// ValidateMCPToolIdentity checks the bounded MCP identity grammar: each part
-// starts with an ASCII letter or digit, continues with ASCII letters, digits,
-// '_', '-' or '.', and the full qualified name is at most
-// MaxMCPQualifiedToolNameBytes bytes.
+// ValidateMCPToolIdentity checks the bounded MCP identity grammar from
+// contracts: each part starts with an ASCII letter or digit, continues with
+// ASCII letters, digits, '_', '-' or '.', and the full qualified name is at
+// most MaxMCPQualifiedToolNameBytes bytes. The capability error taxonomy is
+// preserved here.
 func ValidateMCPToolIdentity(serverID, toolName string) error {
-	if !validMCPNamePart(serverID) {
+	if !contracts.ValidMCPIdentityPart(serverID) {
 		return invalidInput("server_id must match [A-Za-z0-9][A-Za-z0-9_.-]*")
 	}
-	if !validMCPNamePart(toolName) {
+	if !contracts.ValidMCPIdentityPart(toolName) {
 		return invalidInput("tool_name must match [A-Za-z0-9][A-Za-z0-9_.-]*")
 	}
 	if len(MCPQualifiedToolName(serverID, toolName)) > MaxMCPQualifiedToolNameBytes {
@@ -79,37 +81,16 @@ func ValidateMCPToolIdentity(serverID, toolName string) error {
 	return nil
 }
 
-func validMCPNamePart(value string) bool {
-	if value == "" {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 {
-			if !isLetter && !isDigit {
-				return false
-			}
-			continue
-		}
-		if !isLetter && !isDigit && c != '_' && c != '-' && c != '.' {
-			return false
-		}
-	}
-	return true
-}
-
-// LifecycleState is the closed asset lifecycle vocabulary: active or revoked.
-// Lifecycle is derived from the append-only facts (a release is active until a
-// revocation targets it) and has no other states or scheduled transitions.
-type LifecycleState string
+// LifecycleState aliases the neutral closed asset lifecycle vocabulary owned
+// by contracts: active or revoked. Lifecycle is derived from the append-only
+// facts (a release is active until a revocation targets it).
+type LifecycleState = contracts.LifecycleState
 
 const (
 	// LifecycleActive marks a release that has no revocation recorded.
-	LifecycleActive LifecycleState = "active"
+	LifecycleActive = contracts.LifecycleActive
 	// LifecycleRevoked marks a release with a recorded soft revocation.
-	LifecycleRevoked LifecycleState = "revoked"
+	LifecycleRevoked = contracts.LifecycleRevoked
 )
 
 // SkillSource is the closed provenance vocabulary of skill assets admitted by
