@@ -4,7 +4,7 @@ All notable changes to `VERA-Capability` are recorded here.
 
 ## [Unreleased] — 2026-12-31 — Additive MCP asset type
 
-- **MCP release review-state projection.** Add `ListMCPReleaseReviewStates(ctx)` returning every MCP per-tool release with lifecycle and the derived latest-review state (`missing`/`rejected`/`mismatched`/`expired`/`malformed`/`approved`), computed from the highest `review_seq` row with digest/self-review/expiry checks; additive read-only query, flag-gated, existing listing unchanged. Acceptance `--- PASS:` count is now 66 (adds real-PG coverage for review supersede ordering and clock-driven review expiry).
+- **MCP release review-state projection.** Add `ListMCPReleaseReviewStates(ctx)` returning every MCP per-tool release with lifecycle and the derived latest-review state (`missing`/`rejected`/`mismatched`/`expired`/`malformed`/`approved`), computed from the highest `review_seq` row with digest/self-review/expiry checks; additive read-only query, flag-gated, existing listing unchanged. Additive `snapshot_digest` projection field aliases the shared per-server release digest for runtime snapshot checks. Acceptance `--- PASS:` count is now 67 (adds real-PG coverage for review supersede ordering and clock-driven review expiry, plus shared canonical digest vectors).
 
 - **Migration 0004 (`mcp_capability_type`).** Additive schema extension of the
   same tables: `capability_type IN ('tool','skill','mcp')` paired with

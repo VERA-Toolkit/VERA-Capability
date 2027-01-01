@@ -29,21 +29,26 @@ const (
 // state of its latest ReviewRecord (highest review_seq). It is a read-only
 // additive projection over the existing append-only tables.
 type MCPReleaseReviewRecord struct {
-	ReleaseID           contracts.ReleaseID `json:"release_id"`
-	ServerID            string              `json:"server_id"`
-	Version             string              `json:"version"`
-	ToolName            string              `json:"tool_name"`
-	ToolDigest          string              `json:"tool_digest"`
-	ReleaseDigest       string              `json:"release_digest"`
-	SourceKind          string              `json:"source_kind"`
-	Owner               string              `json:"owner"`
-	Lifecycle           LifecycleState      `json:"lifecycle"`
-	ReviewID            contracts.ReviewID  `json:"review_id,omitempty"`
-	ReviewVerdict       string              `json:"review_verdict,omitempty"`
-	ReviewReleaseDigest string              `json:"review_release_digest,omitempty"`
-	ReviewToolDigest    string              `json:"review_tool_digest,omitempty"`
-	ReviewValidUntil    *time.Time          `json:"review_valid_until,omitempty"`
-	ReviewState         MCPReviewState      `json:"review_state"`
+	ReleaseID     contracts.ReleaseID `json:"release_id"`
+	ServerID      string              `json:"server_id"`
+	Version       string              `json:"version"`
+	ToolName      string              `json:"tool_name"`
+	ToolDigest    string              `json:"tool_digest"`
+	ReleaseDigest string              `json:"release_digest"`
+	// SnapshotDigest is the server-level reviewed snapshot digest shared by
+	// every per-tool release row of one server version. It is the same value
+	// as ReleaseDigest, exposed under an explicit name for runtime snapshot
+	// verification (instructions + complete tool list + per-tool descriptors).
+	SnapshotDigest      string             `json:"snapshot_digest"`
+	SourceKind          string             `json:"source_kind"`
+	Owner               string             `json:"owner"`
+	Lifecycle           LifecycleState     `json:"lifecycle"`
+	ReviewID            contracts.ReviewID `json:"review_id,omitempty"`
+	ReviewVerdict       string             `json:"review_verdict,omitempty"`
+	ReviewReleaseDigest string             `json:"review_release_digest,omitempty"`
+	ReviewToolDigest    string             `json:"review_tool_digest,omitempty"`
+	ReviewValidUntil    *time.Time         `json:"review_valid_until,omitempty"`
+	ReviewState         MCPReviewState     `json:"review_state"`
 }
 
 const listMCPReleaseReviewRecordsSQL = `
@@ -143,6 +148,7 @@ func (s *Store) ListMCPReleaseReviewStates(ctx context.Context) ([]MCPReleaseRev
 			ToolName:            toolName,
 			ToolDigest:          toolDigest,
 			ReleaseDigest:       relDigest,
+			SnapshotDigest:      relDigest,
 			SourceKind:          sourceKind,
 			Owner:               owner,
 			Lifecycle:           lifecycle,

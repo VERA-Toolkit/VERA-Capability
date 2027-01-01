@@ -680,6 +680,9 @@ func TestCapabilityPGMCPReleaseReviewStatesProjection(t *testing.T) {
 		if rec.Lifecycle != capability.LifecycleActive || rec.ReviewState != capability.MCPReviewStateMissing || rec.ReviewID != "" {
 			t.Fatalf("unreviewed state = %+v, want active/missing", rec)
 		}
+		if rec.SnapshotDigest != mcpTestSnapshotDigest || rec.SnapshotDigest != rec.ReleaseDigest {
+			t.Fatalf("snapshot digest = %q release digest = %q, want %q", rec.SnapshotDigest, rec.ReleaseDigest, mcpTestSnapshotDigest)
+		}
 	}
 
 	// Approve search, reject index_doc; the projection reports newest review per tool.

@@ -557,8 +557,8 @@ Real PostgreSQL is the only acceptance backend. Unit tests cover only
 database-free validation and migration metadata. PG tests are skipped when
 `VERA_TEST_PG_DSN` is unset; a run with `SKIP > 0` is not a green acceptance
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
-DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 65
-`--- PASS:` lines (43 top-level tests + 22 subtests). `scripts/check.sh
+DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 67
+`--- PASS:` lines (45 top-level tests + 22 subtests). `scripts/check.sh
 --unit` is the explicit database-free, non-acceptance mode. CI runs the
 strict script against a PostgreSQL 16 service, asserts that invoking it
 without a DSN fails, and runs a race-enabled real-PostgreSQL step
