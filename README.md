@@ -105,12 +105,12 @@ go test ./... -count=1 -v
 `GOWORK=off`: it requires `VERA_TEST_PG_DSN` (real PostgreSQL is the only
 accepted backend), and requires exit 0, `FAIL=0`, `SKIP=0` and exactly the
 expected number of `--- PASS:` lines (`VERA_CAPABILITY_EXPECTED_PASS`, default
-65). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
+67). Without `VERA_TEST_PG_DSN` the script exits non-zero; the opt-in
 database-free check is `scripts/check.sh --unit` and is labelled "UNIT MODE
 (not acceptance evidence)". A bare `go test ./...` without PostgreSQL reports
-`SKIP` for the real-PG tests and is not acceptance evidence. CI
-(`.github/workflows/ci.yml`) starts a `postgres:16-alpine` service and runs the
-same acceptance script, plus asserts the no-DSN invocation fails. Row counts,
+`SKIP` for the real-PG tests and is not acceptance evidence. Local CI is the only authority: run `bash scripts/check.sh` with a real
+`VERA_TEST_PG_DSN` before pushing; GitHub Actions does not run code CI in this
+repository. The script exits non-zero when `VERA_TEST_PG_DSN` is unset. Row counts,
 status and decision behavior are accepted only from a real PostgreSQL run with
 `VERA_TEST_PG_DSN` set (see Testing).
 
@@ -559,10 +559,10 @@ database-free validation and migration metadata. PG tests are skipped when
 run. The acceptance gate `scripts/check.sh` therefore exits non-zero when the
 DSN is missing and otherwise requires exit 0 / FAIL=0 / SKIP=0 / exactly 67
 `--- PASS:` lines (45 top-level tests + 22 subtests). `scripts/check.sh
---unit` is the explicit database-free, non-acceptance mode. CI runs the
-strict script against a PostgreSQL 16 service, asserts that invoking it
-without a DSN fails, and runs a race-enabled real-PostgreSQL step
-(`CGO_ENABLED=1 go test -race`) with the same exact PASS/SKIP/FAIL counts.
+--unit` is the explicit database-free, non-acceptance mode. Local CI is the
+only authority: run the strict script with a real PostgreSQL DSN before
+pushing; GitHub Actions does not run code CI in this repository. Invoking the
+script without a DSN fails by design.
 
 ```sh
 export VERA_TEST_PG_DSN='postgres://<admin-user>:<password>@<host>:<port>/<existing-db>?sslmode=disable'
@@ -572,7 +572,7 @@ bash scripts/check.sh --unit              # opt-in DB-free quick check (not acce
 ```
 
 - The DSN must be a `postgres://` URL. **Its role must be a superuser** (for
-  the disposable local/CI PostgreSQL instance, e.g. the `POSTGRES_USER` of the
+  the disposable local PostgreSQL instance, e.g. the `POSTGRES_USER` of the
   service container): tests create and drop uniquely named temporary databases
   (`template0`) and cluster-wide temporary LOGIN roles with random passwords,
   transfer ownership of the capability schema/table to non-superuser probe
@@ -751,7 +751,7 @@ None of the items below is claimed as frozen owner/ADR text.
    non-superuser connections. Production credential/role provisioning is
    deployment-owned; no admin DSN is stored in this repository. **The
    integration test harness requires the `VERA_TEST_PG_DSN` role to be a
-   superuser** on a disposable local/CI PostgreSQL instance (it creates/drops
+   superuser** on a disposable local PostgreSQL instance (it creates/drops
    temp databases and cluster-wide temp roles, transfers ownership,
    `ALTER ROLE ... BYPASSRLS`, grants sequence privileges and disables
    triggers in a corruption probe); `CREATEDB`/`CREATEROLE` alone are not
