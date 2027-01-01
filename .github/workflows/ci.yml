@@ -67,4 +67,4 @@ jobs:
           test "$status" -eq 0
           test "$fail" -eq 0
           test "$skip" -eq 0
-          test "$pass" -eq "${VERA_CAPABILITY_EXPECTED_PASS:-65}"
+          test "$pass" -eq "${VERA_CAPABILITY_EXPECTED_PASS:-66}"
